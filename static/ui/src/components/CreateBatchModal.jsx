@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+
+const nextLotId = () => `LOT-NEW-${Math.floor(100 + Math.random() * 899)}`;
 
 export default function CreateBatchModal({ open, onClose, onCreate }) {
-  const [id, setId] = useState(`LOT-NEW-${Math.floor(100 + Math.random() * 899)}`);
+  const [id, setId] = useState(nextLotId);
   const [productName, setProductName] = useState('Fresh Mozzarella & Cream Cases (600 kg)');
   const [category, setCategory] = useState('DAIRY_FRESH');
   const [supplier, setSupplier] = useState('ColdLink Express');
@@ -10,6 +12,12 @@ export default function CreateBatchModal({ open, onClose, onCreate }) {
   const [initialTempC, setInitialTempC] = useState('2.6');
   const [checkpoint, setCheckpoint] = useState('Origin Loading Bay');
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setId(nextLotId());
+    }
+  }, [open]);
 
   if (!open) return null;
 

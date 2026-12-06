@@ -77,6 +77,8 @@ export default function ThermalChart({ batch }) {
           const isCritical = r.temperatureC >= risk.criticalTempC;
           const isWarn = r.temperatureC > risk.maxTempC || r.temperatureC < risk.minTempC;
           const color = isCritical ? '#c9372c' : isWarn ? '#d97706' : '#1f845a';
+          const labelStep = readings.length <= 6 ? 1 : Math.ceil(readings.length / 5);
+          const showXLabel = idx === 0 || idx === readings.length - 1 || idx % labelStep === 0;
           return (
             <g key={`${r.timestamp}-${idx}`}>
               <circle cx={cx} cy={cy} r="4.5" fill={color} stroke="#fff" strokeWidth="1.5">
@@ -85,9 +87,11 @@ export default function ThermalChart({ batch }) {
               <text x={cx} y={cy - 8} textAnchor="middle" fontSize="9.5" fill="#172b4d" fontWeight="600">
                 {r.temperatureC.toFixed(1)}°
               </text>
-              <text x={cx} y={h - 10} textAnchor="middle" fontSize="9" fill="#5e6c84">
-                {r.checkpoint.slice(0, 10)}
-              </text>
+              {showXLabel && (
+                <text x={cx} y={h - 10} textAnchor="middle" fontSize="9" fill="#5e6c84">
+                  {r.checkpoint.slice(0, 10)}
+                </text>
+              )}
             </g>
           );
         })}

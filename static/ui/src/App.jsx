@@ -10,6 +10,7 @@ const RISK_ORDER = { CRITICAL: 0, WARNING: 1, NOMINAL: 2 };
 
 export default function App() {
   const [state, setState] = useState(null);
+  const [bridgeModuleKey, setBridgeModuleKey] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
   const [selectedContext, setSelectedContext] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -26,7 +27,10 @@ export default function App() {
   const loadDashboard = useCallback(async () => {
     setLoading(true);
     try {
-      await view.getContext().catch(() => null);
+      const ctx = await view.getContext().catch(() => null);
+      if (ctx?.moduleKey) {
+        setBridgeModuleKey(ctx.moduleKey);
+      }
       const data = await invoke('getDashboardState');
       setState(data);
       setSelectedContext(data.connectedContext);
@@ -65,6 +69,16 @@ export default function App() {
       const res = await invoke('getBatchContext', { batchId });
       if (res?.ok && res.connectedContext) {
         setSelectedContext(res.connectedContext);
+      }
+      if (res?.ok && res.batch) {
+        setState((prev) =>
+          prev
+            ? {
+                ...prev,
+                batches: (prev.batches || []).map((b) => (b.id === res.batch.id ? res.batch : b))
+              }
+            : prev
+        );
       }
     } catch {
       // Keep existing context snapshot on transient failure
@@ -141,7 +155,9 @@ export default function App() {
         batches: res.batches || prev.batches,
         auditLog: res.auditLog || prev.auditLog
       }));
-      showToast(`Created Jira issue ${res.issueKey} (${res.actionType}) for ${activeBatch.id}.`);
+      showToast(
+        `${res.updatedExisting ? 'Updated existing' : 'Created'} Jira issue ${res.issueKey} (${res.actionType}) for ${activeBatch.id}.`
+      );
     } catch (err) {
       showToast(`Dispatch error: ${err?.message || String(err)}`, true);
     } finally {
@@ -194,12 +210,8 @@ export default function App() {
     try {
       const res = await invoke('resetDemoData');
       if (res?.ok) {
-        setState((prev) => ({
-          ...prev,
-          batches: res.batches,
-          auditLog: res.auditLog
-        }));
         showToast('Baseline telemetry batches reset for fresh demo.');
+        await loadDashboard();
       }
     } catch (err) {
       showToast(`Reset failed: ${err?.message || String(err)}`, true);
@@ -208,9 +220,10 @@ export default function App() {
     }
   };
 
+  const resolvedModuleKey = bridgeModuleKey || state?.moduleKey;
   const isCompactPanel =
-    state?.moduleKey === 'coldchain-issue-panel' ||
-    state?.moduleKey === 'coldchain-live-macro' ||
+    resolvedModuleKey === 'coldchain-issue-panel' ||
+    resolvedModuleKey === 'coldchain-live-macro' ||
     Boolean(state?.issueKey);
 
   if (loading && !state) {
@@ -399,9 +412,16 @@ export default function App() {
                       {activeBatch.route} • ETA {activeBatch.etaMinutes} min • Value ${activeBatch.valueUsd?.toLocaleString()}
                     </div>
                   </div>
-                  <span className={`pill pill-${activeBatch.risk?.riskLevel}`}>
-                    {activeBatch.risk?.riskLevel} ({activeBatch.risk?.riskScore}/100)
-                  </span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    <span className={`pill ${activeBatch.risk?.policySource === 'confluence-live' ? 'pill-INFO' : 'pill-MCP'}`}>
+                      {activeBatch.risk?.policySource === 'confluence-live'
+                        ? `Live Policy: ${activeBatch.risk?.policyPageTitle || 'Confluence'}`
+                        : 'Built-in HACCP Rules'}
+                    </span>
+                    <span className={`pill pill-${activeBatch.risk?.riskLevel}`}>
+                      {activeBatch.risk?.riskLevel} ({activeBatch.risk?.riskScore}/100)
+                    </span>
+                  </div>
                 </div>
 
                 <div className={`alert-banner alert-${activeBatch.risk?.riskLevel}`}>
@@ -540,7 +560,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <QrBadgeCard batch={activeBatch} webhookUrl={state?.webhookUrl} />
+                  <QrBadgeCard batch={activeBatch} webhookUrl={state?.webhookUrl} webhookToken={state?.webhookToken} />
                 </div>
               </div>
 
@@ -569,7 +589,8 @@ export default function App() {
                   </ul>
                   {state?.webhookUrl && (
                     <div style={{ marginTop: 8, fontSize: 11.5, color: '#5e6c84' }}>
-                      Live QR/IoT Intake Endpoint: <span className="code-chip">{state.webhookUrl}</span>
+                      Authenticated QR/IoT Intake Endpoint (header <span className="code-chip">x-coldchain-token</span>):{' '}
+                      <span className="code-chip">{state.webhookUrl}</span>
                     </div>
                   )}
                 </div>

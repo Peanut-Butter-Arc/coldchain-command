@@ -46,8 +46,120 @@ export const CATEGORY_SPECS = {
   }
 };
 
-export function getCategorySpec(categoryCode) {
-  return CATEGORY_SPECS[categoryCode] || CATEGORY_SPECS.DAIRY_FRESH;
+export function getCategorySpec(categoryCode, policyOverrides = null) {
+  const base = CATEGORY_SPECS[categoryCode] || CATEGORY_SPECS.DAIRY_FRESH;
+  const override = policyOverrides?.categories?.[base.code];
+  if (!override) {
+    return { ...base, policySource: 'built-in-defaults', policyPageTitle: null };
+  }
+  return {
+    ...base,
+    minTempC: Number.isFinite(override.minTempC) ? override.minTempC : base.minTempC,
+    maxTempC: Number.isFinite(override.maxTempC) ? override.maxTempC : base.maxTempC,
+    criticalTempC: Number.isFinite(override.criticalTempC) ? override.criticalTempC : base.criticalTempC,
+    maxExcursionMinutes:
+      Number.isFinite(override.maxExcursionMinutes) && override.maxExcursionMinutes > 0
+        ? override.maxExcursionMinutes
+        : base.maxExcursionMinutes,
+    policySource: 'confluence-live',
+    policyPageTitle: override.sourceTitle || policyOverrides?.sourceTitle || null
+  };
+}
+
+/**
+ * Parses live HACCP threshold tables and supplier SLA rules from Confluence pages (storage HTML / plain text).
+ * Enables operators to adjust thermal limits directly in Confluence and see ColdChain recalculate immediately.
+ */
+export function parseConfluenceHaccpOverrides(pages = []) {
+  const categories = {};
+  const priorityHubs = new Set();
+  let slaPenaltyRate = null;
+  let sourceTitle = null;
+  let slaSourceTitle = null;
+
+  const categoryMatchers = [
+    { code: 'DAIRY_FRESH', pattern: /HACCP-DAIRY-01|Fresh Dairy/i },
+    { code: 'PROTEIN_CHILLED', pattern: /HACCP-PROTEIN-02|Chilled Protein/i },
+    { code: 'PRODUCE_CRISPY', pattern: /HACCP-PRODUCE-03|Fresh Produce/i },
+    { code: 'COLD_PHARMA', pattern: /GDP-PHARMA-04|Cold Biologics|Cold Pharma/i }
+  ];
+
+  for (const page of pages) {
+    const title = String(page?.title || '');
+    const rawHtml = String(page?.storageHtml || page?.bodyHtml || page?.excerpt || '');
+    if (!rawHtml) continue;
+
+    // Extract table rows from Confluence storage XHTML
+    const rowMatches = [...rawHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
+    for (const rowMatch of rowMatches) {
+      const cells = [...rowMatch[1].matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((c) =>
+        c[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+      );
+      if (cells.length < 4) continue;
+
+      const labelCell = cells[0];
+      const matchedCat = categoryMatchers.find((m) => m.pattern.test(labelCell));
+      if (!matchedCat) continue;
+
+      const bandMatch = cells[1].match(/(-?\d+(?:\.\d+)?)\s*(?:°?\s*C)?\s*(?:-|–|to)\s*(-?\d+(?:\.\d+)?)\s*(?:°?\s*C)?/i);
+      const critMatch = cells[2].match(/(-?\d+(?:\.\d+)?)/);
+      const excMatch = cells[3].match(/(\d+)/);
+
+      const entry = { sourceTitle: title || 'Confluence HACCP Policy' };
+      if (bandMatch) {
+        const low = Number(bandMatch[1]);
+        const high = Number(bandMatch[2]);
+        if (Number.isFinite(low) && Number.isFinite(high) && low < high) {
+          entry.minTempC = low;
+          entry.maxTempC = high;
+        }
+      }
+      if (critMatch && Number.isFinite(Number(critMatch[1]))) {
+        entry.criticalTempC = Number(critMatch[1]);
+      }
+      if (excMatch && Number.isFinite(Number(excMatch[1])) && Number(excMatch[1]) > 0) {
+        entry.maxExcursionMinutes = Number(excMatch[1]);
+      }
+
+      if (
+        entry.minTempC !== undefined ||
+        entry.criticalTempC !== undefined ||
+        entry.maxExcursionMinutes !== undefined
+      ) {
+        categories[matchedCat.code] = entry;
+        sourceTitle = sourceTitle || title;
+      }
+    }
+
+    // Parse optional SLA penalty percentage & priority hubs from SLA Confluence pages
+    const plain = rawHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    if (/sla|supplier|replacement|priority/i.test(`${title} ${plain}`)) {
+      const penaltyMatch = plain.match(/(\d{1,2})\s*%\s*(?:sla\s*)?(?:penalty|credit|claim)/i);
+      if (penaltyMatch) {
+        const pct = Number(penaltyMatch[1]);
+        if (pct >= 5 && pct <= 100) {
+          slaPenaltyRate = pct / 100;
+          slaSourceTitle = title;
+        }
+      }
+      const hubMatches = plain.match(/\b(?:Kitchen|Clinic|Hub|Branch|Dock|Monterrey|San-Pedro)-[A-Za-z0-9-]+\b/g) || [];
+      for (const h of hubMatches) {
+        priorityHubs.add(h);
+      }
+      if (!slaSourceTitle && hubMatches.length > 0) {
+        slaSourceTitle = title;
+      }
+    }
+  }
+
+  return {
+    categories,
+    slaPenaltyRate,
+    priorityHubs: [...priorityHubs],
+    sourceTitle,
+    slaSourceTitle,
+    syncedAt: new Date().toISOString()
+  };
 }
 
 export function buildSmartLinkUrl(batchId) {
@@ -135,10 +247,16 @@ function isOutOfBand(temp, spec) {
  * Evaluates cumulative thermal excursion (exact consecutive interval duration & degree-minutes),
  * remaining shelf life, spoilage window margin, financial ROI, and recommended disposition.
  */
-export function evaluateBatchRisk(batch) {
-  const spec = getCategorySpec(batch?.category);
+export function evaluateBatchRisk(batch, policyOverrides = null) {
+  const spec = getCategorySpec(batch?.category, policyOverrides);
   const cargoValueUsd = Number(batch?.valueUsd) || 0;
-  const slaPenaltyUsd = Math.round(cargoValueUsd * 0.25);
+  const penaltyRate =
+    Number.isFinite(policyOverrides?.slaPenaltyRate) &&
+    policyOverrides.slaPenaltyRate >= 0.05 &&
+    policyOverrides.slaPenaltyRate <= 1
+      ? policyOverrides.slaPenaltyRate
+      : 0.25;
+  const slaPenaltyUsd = Math.round(cargoValueUsd * penaltyRate);
 
   const readings = Array.isArray(batch?.telemetry)
     ? [...batch.telemetry].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
@@ -149,6 +267,8 @@ export function evaluateBatchRisk(batch) {
       batchId: batch?.id || 'UNKNOWN',
       protocolTag: spec.protocolTag,
       categoryLabel: spec.label,
+      policySource: spec.policySource,
+      policyPageTitle: spec.policyPageTitle,
       minTempC: spec.minTempC,
       maxTempC: spec.maxTempC,
       criticalTempC: spec.criticalTempC,
@@ -286,6 +406,8 @@ export function evaluateBatchRisk(batch) {
     batchId: batch.id,
     protocolTag: spec.protocolTag,
     categoryLabel: spec.label,
+    policySource: spec.policySource,
+    policyPageTitle: spec.policyPageTitle,
     minTempC: spec.minTempC,
     maxTempC: spec.maxTempC,
     criticalTempC: spec.criticalTempC,

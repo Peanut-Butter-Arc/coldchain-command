@@ -1,0 +1,243 @@
+import test, { mock } from 'node:test';
+import assert from 'node:assert/strict';
+
+const store = new Map();
+const apiRequests = [];
+
+await mock.module('@forge/kvs', {
+  exports: {
+    kvs: {
+      async get(key) {
+        return store.has(key) ? structuredClone(store.get(key)) : undefined;
+      },
+      async set(key, value) {
+        store.set(key, structuredClone(value));
+      },
+      async delete(key) {
+        store.delete(key);
+      }
+    }
+  }
+});
+
+function createMockClient(authMode) {
+  return {
+    async requestJira(pathObj, init = {}) {
+      const path = String(pathObj);
+      const body = init.body ? JSON.parse(init.body) : null;
+      apiRequests.push({ product: 'jira', authMode, path, method: init.method || 'GET', body });
+
+      if (path.includes('/rest/api/3/myself')) {
+        return { ok: true, status: 200, async json() { return { accountId: 'acc-1', displayName: 'QA Lead' }; } };
+      }
+      if (path.includes('/rest/api/3/project/search')) {
+        return { ok: true, status: 200, async json() { return { values: [{ id: '10001', key: 'CLSD', name: 'ColdChain Ops' }] }; } };
+      }
+      if (path.includes('/rest/api/3/search/jql')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              issues: [
+                {
+                  id: '2001',
+                  key: 'CLSD-1',
+                  fields: { summary: 'Kitchen-Roma-01 dispatch', status: { name: 'Open' }, priority: { name: 'High' }, labels: [], project: { key: 'CLSD' } }
+                }
+              ]
+            };
+          }
+        };
+      }
+      if (path.includes('/rest/api/3/issue/createmeta/')) {
+        return { ok: true, status: 200, async json() { return { issueTypes: [{ name: 'Task', subtask: false }] }; } };
+      }
+      if (path.endsWith('/rest/api/3/issue') && init.method === 'POST') {
+        return { ok: true, status: 201, async json() { return { id: '3001', key: 'CLSD-99' }; } };
+      }
+      if (path.includes('/rest/api/3/issue/CLSD-99?')) {
+        return { ok: true, status: 200, async json() { return { key: 'CLSD-99', fields: { summary: 'Existing', status: { name: 'Open' } } }; } };
+      }
+      if (path.includes('/comment') && init.method === 'POST') {
+        return { ok: true, status: 201, async json() { return { id: 'c-1' }; } };
+      }
+      return { ok: false, status: 404, async text() { return 'Not found'; } };
+    },
+    async requestConfluence(pathObj) {
+      const path = String(pathObj);
+      apiRequests.push({ product: 'confluence', authMode, path });
+      if (path.includes('/wiki/api/v2/spaces')) {
+        return { ok: true, status: 200, async json() { return { results: [{ id: 'sp-1', key: 'OPS', name: 'Operations' }] }; } };
+      }
+      if (path.includes('/wiki/api/v2/pages')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              results: [
+                {
+                  id: 'pg-unrelated',
+                  title: 'Company Holiday Calendar',
+                  spaceId: 'sp-1',
+                  body: { storage: { value: '<p>2026 office holidays</p>' } }
+                },
+                {
+                  id: 'pg-haccp',
+                  title: 'ColdChain HACCP Protocol (HACCP-01)',
+                  spaceId: 'sp-1',
+                  body: {
+                    storage: {
+                      value: '<table><tr><th>Category</th><th>Safe Band</th><th>Critical Ceiling</th><th>Max Excursion</th><th>Action</th></tr><tr><td>Fresh Dairy (HACCP-DAIRY-01)</td><td>0.0C - 3.5C</td><td>6.0C</td><td>25 min</td><td>Quarantine</td></tr></table>'
+                    }
+                  }
+                }
+              ]
+            };
+          }
+        };
+      }
+      return { ok: false, status: 404, async text() { return 'Not found'; } };
+    },
+    async requestTeamworkGraph() {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            data: {
+              atlassianUserGoalsAndProjects: { edges: [] },
+              atlassianUserAssignedJiraWorkItems: { edges: [] },
+              atlassianUserReportedJiraWorkItems: { edges: [] },
+              jiraSpaceWorkItems: { edges: [] }
+            }
+          };
+        }
+      };
+    }
+  };
+}
+
+await mock.module('@forge/api', {
+  exports: {
+    default: {
+      asUser: () => createMockClient('asUser'),
+      asApp: () => createMockClient('asApp')
+    },
+    route: (strings, ...values) => strings.reduce((acc, s, i) => acc + s + (values[i] ?? ''), ''),
+    webTrigger: {
+      async getUrl() {
+        return 'https://example.atlassian-dev.net/x1/mock-trigger';
+      }
+    }
+  }
+});
+
+const { getOrCreateWebhookToken, getBatch } = await import('../src/services/storageService.js');
+const { getAtlassianOverview, executeJiraContingency } = await import('../src/services/atlassianSync.js');
+const { handleQrIntakeWebhook, handleJiraIssueCreated } = await import('../src/triggers.js');
+const { resolveColdChainSmartLink } = await import('../src/smartLinks.js');
+const { evaluateThermalRisk } = await import('../src/rovoActions.js');
+
+test('getAtlassianOverview uses bounded JQL and filters unrelated Confluence pages', async () => {
+  store.clear();
+  apiRequests.length = 0;
+
+  const overview = await getAtlassianOverview();
+  const jqlCall = apiRequests.find((r) => r.path.includes('/rest/api/3/search/jql'));
+  assert.ok(jqlCall, 'Expected JQL call');
+  assert.match(jqlCall.body.jql, /updated\s*>=/i, 'JQL must be bounded to satisfy Jira Cloud API');
+
+  assert.equal(overview.confluenceProtocols.length, 1);
+  assert.equal(overview.confluenceProtocols[0].title, 'ColdChain HACCP Protocol (HACCP-01)');
+
+  const riskRes = await evaluateThermalRisk({ batchId: 'LOT-MX-402' });
+  assert.equal(riskRes.policySource, 'confluence-live');
+  assert.equal(riskRes.riskLevel, 'CRITICAL');
+});
+
+test('handleQrIntakeWebhook enforces per-site token and rejects unauthorized requests', async () => {
+  store.clear();
+  apiRequests.length = 0;
+
+  const unauth = await handleQrIntakeWebhook({
+    queryParameters: { lot: ['LOT-MX-402'], temp: ['8.9'] }
+  });
+  assert.deepEqual(unauth, { outputKey: 'unauthorized' });
+
+  const token = await getOrCreateWebhookToken();
+  const okRes = await handleQrIntakeWebhook({
+    headers: { 'x-coldchain-token': [token] },
+    body: JSON.stringify({ batchId: 'LOT-PUE-115', temperatureC: 3.1, checkpoint: 'Gate-2' })
+  });
+  assert.deepEqual(okRes, { outputKey: 'ok' });
+});
+
+test('executeJiraContingency updates existing linked issue with inlineCard and prevents trigger self-loop', async () => {
+  store.clear();
+  apiRequests.length = 0;
+
+  const batch = await getBatch('LOT-MX-402');
+  const first = await executeJiraContingency({ batch, actionType: 'EXPEDITE_ROUTING' });
+  assert.equal(first.ok, true);
+  assert.equal(first.issueKey, 'CLSD-99');
+  assert.equal(first.updatedExisting, false);
+
+  const createReq = apiRequests.find((r) => r.path.endsWith('/rest/api/3/issue') && r.method === 'POST');
+  const hasInlineCard = createReq.body.fields.description.content.some((block) =>
+    (block.content || []).some((node) => node.type === 'inlineCard')
+  );
+  assert.equal(hasInlineCard, true, 'Jira ADF must embed Teamwork Graph Smart Link as inlineCard');
+
+  // Second contingency updates CLSD-99 instead of creating duplicate ticket
+  const updatedBatch = await getBatch('LOT-MX-402');
+  const second = await executeJiraContingency({ batch: updatedBatch, actionType: 'QUARANTINE_REPLACE' });
+  assert.equal(second.ok, true);
+  assert.equal(second.issueKey, 'CLSD-99');
+  assert.equal(second.updatedExisting, true);
+
+  // Trigger must skip ColdChain's own created issue
+  apiRequests.length = 0;
+  await handleJiraIssueCreated({
+    issue: {
+      key: 'CLSD-99',
+      fields: {
+        summary: '[COLDCHAIN CRITICAL] Quarantine & Immediate Replacement: LOT-MX-402',
+        labels: ['coldchain-command', 'lot-mx-402']
+      }
+    }
+  });
+  assert.equal(apiRequests.length, 0, 'Trigger must ignore ColdChain-created issues to prevent self-loop');
+
+  // Trigger must respond to genuine external user Jira ticket
+  await handleJiraIssueCreated({
+    issue: {
+      key: 'CLSD-105',
+      fields: {
+        summary: 'Driver reported warm trailer for LOT-PUE-115',
+        labels: []
+      }
+    }
+  });
+  const autoComment = apiRequests.find((r) => r.path.includes('/issue/CLSD-105/comment'));
+  assert.ok(autoComment, 'Trigger should auto-triage external Jira issues mentioning a lot ID');
+});
+
+test('resolveColdChainSmartLink resolves valid lot URLs and rejects invalid ones', async () => {
+  store.clear();
+  const res = await resolveColdChainSmartLink({
+    payload: {
+      urls: [
+        'https://coldchain-command.app/lot/LOT-MX-402',
+        'https://coldchain-command.app/lot/DOES-NOT-EXIST'
+      ]
+    }
+  });
+
+  assert.equal(res.entities.length, 2);
+  assert.equal(res.entities[0].meta.access, 'granted');
+  assert.equal(res.entities[0].entity.schemaVersion, '2.0');
+  assert.match(res.entities[0].entity.displayName, /LOT-MX-402/);
+  assert.equal(res.entities[1].meta.access, 'forbidden');
+});

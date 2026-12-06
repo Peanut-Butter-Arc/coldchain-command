@@ -1,5 +1,5 @@
 import { evaluateBatchRisk, parseQrPayload } from './services/coldchainDomain.js';
-import { getBatch, recordTelemetryReading } from './services/storageService.js';
+import { getBatch, getPolicyOverrides, recordTelemetryReading } from './services/storageService.js';
 import {
   executeJiraContingency,
   getAtlassianOverview,
@@ -17,41 +17,45 @@ export async function inspectBatchContext(payload, context) {
     return { ok: false, error: 'Provide a valid batchId (for example LOT-MX-402).' };
   }
 
-  const batch = await getBatch(batchId);
-  if (!batch) {
+  const initialBatch = await getBatch(batchId);
+  if (!initialBatch) {
     return { ok: false, error: `Batch ${batchId} was not found in ColdChain registry.` };
   }
 
   const overview = await getAtlassianOverview();
+  const protocols = await searchConfluenceProtocols(initialBatch.category.split('_')[0].toLowerCase());
+  const [policyOverrides, batch] = await Promise.all([getPolicyOverrides(), getBatch(batchId)]);
+  const activeBatch = batch || initialBatch;
   const twg = await fetchTeamworkGraphContext({
     accountId: overview.user?.accountId,
     cloudId: context?.cloudId || null,
-    projectId: overview.projects?.[0]?.id
+    projectId: overview.projects?.[0]?.id,
+    batch: activeBatch
   });
-  const protocols = await searchConfluenceProtocols(batch.category.split('_')[0].toLowerCase());
 
   return {
     ok: true,
     batch: {
-      id: batch.id,
-      qrUri: batch.qrUri,
-      smartLinkUrl: batch.smartLinkUrl,
-      productName: batch.productName,
-      category: batch.category,
-      supplier: batch.supplier,
-      route: batch.route,
-      destinationHubs: batch.destinationHubs,
-      vehicleId: batch.vehicleId,
-      etaMinutes: batch.etaMinutes,
-      valueUsd: batch.valueUsd,
-      disposition: batch.disposition,
-      linkedIssues: batch.linkedIssues,
-      recentTelemetry: (batch.telemetry || []).slice(-6)
+      id: activeBatch.id,
+      qrUri: activeBatch.qrUri,
+      smartLinkUrl: activeBatch.smartLinkUrl,
+      productName: activeBatch.productName,
+      category: activeBatch.category,
+      supplier: activeBatch.supplier,
+      route: activeBatch.route,
+      destinationHubs: activeBatch.destinationHubs,
+      vehicleId: activeBatch.vehicleId,
+      etaMinutes: activeBatch.etaMinutes,
+      valueUsd: activeBatch.valueUsd,
+      disposition: activeBatch.disposition,
+      linkedIssues: activeBatch.linkedIssues,
+      recentTelemetry: (activeBatch.telemetry || []).slice(-6)
     },
-    risk: evaluateBatchRisk(batch),
+    risk: evaluateBatchRisk(activeBatch, policyOverrides),
     teamworkGraph: {
       status: twg.status,
       source: twg.source,
+      correlatedCount: twg.correlatedCount,
       goalsAndProjects: twg.goalsAndProjects.slice(0, 5),
       assignedWorkItems: twg.assignedWorkItems.slice(0, 5),
       reportedWorkItems: twg.reportedWorkItems.slice(0, 5),
@@ -71,9 +75,10 @@ export async function evaluateThermalRisk(payload) {
   if (!batch) {
     return { ok: false, error: `Batch ${batchId || '(missing)'} not found.` };
   }
+  const policyOverrides = await getPolicyOverrides();
   return {
     ok: true,
-    ...evaluateBatchRisk(batch)
+    ...evaluateBatchRisk(batch, policyOverrides)
   };
 }
 

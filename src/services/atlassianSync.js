@@ -1,6 +1,19 @@
 import api, { route } from '@forge/api';
-import { buildSmartLinkUrl, evaluateBatchRisk, normalizeBatchId } from './coldchainDomain.js';
-import { appendAudit, getMeta, linkJiraIssueToBatch, listBatches, updateMeta } from './storageService.js';
+import {
+  buildSmartLinkUrl,
+  evaluateBatchRisk,
+  normalizeBatchId,
+  parseConfluenceHaccpOverrides
+} from './coldchainDomain.js';
+import {
+  appendAudit,
+  getMeta,
+  getPolicyOverrides,
+  linkJiraIssueToBatch,
+  listBatches,
+  savePolicyOverrides,
+  updateMeta
+} from './storageService.js';
 
 /**
  * Fetches current Atlassian user, Jira projects, and recent ColdChain-related Jira issues.
@@ -49,9 +62,9 @@ export async function getAtlassianOverview({ useAppAuth = false } = {}) {
       method: 'POST',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        jql: 'ORDER BY updated DESC',
+        jql: 'updated >= -180d ORDER BY updated DESC',
         fields: ['summary', 'status', 'priority', 'labels', 'project', 'updated'],
-        maxResults: 12
+        maxResults: 15
       })
     });
     if (jqlRes.ok) {
@@ -65,6 +78,9 @@ export async function getAtlassianOverview({ useAppAuth = false } = {}) {
         labels: iss.fields?.labels || [],
         projectKey: iss.fields?.project?.key || ''
       }));
+    } else {
+      const errText = await jqlRes.text().catch(() => '');
+      result.errors.push(`Jira JQL HTTP ${jqlRes.status}: ${errText.slice(0, 140)}`);
     }
   } catch (err) {
     result.errors.push(`Jira JQL error: ${err.message}`);
@@ -89,11 +105,13 @@ export async function getAtlassianOverview({ useAppAuth = false } = {}) {
 }
 
 /**
- * Retrieves Confluence pages matching HACCP / Cold Chain / SLA protocols.
+ * Retrieves Confluence pages matching HACCP / Cold Chain / SLA protocols
+ * and syncs live threshold overrides into Forge KVS so Confluence edits drive risk math.
  */
 export async function searchConfluenceProtocols(keyword = '', { useAppAuth = false } = {}) {
   const client = useAppAuth ? api.asApp() : api.asUser();
   const protocols = [];
+  const rawPagesForPolicy = [];
   try {
     const res = await client.requestConfluence(route`/wiki/api/v2/pages?limit=25&body-format=storage`);
     if (!res.ok) return protocols;
@@ -112,21 +130,33 @@ export async function searchConfluenceProtocols(keyword = '', { useAppAuth = fal
         haystack.includes('haccp') ||
         haystack.includes('coldchain') ||
         haystack.includes('cold chain') ||
+        haystack.includes('cold-chain') ||
         haystack.includes('sla') ||
         haystack.includes('dairy') ||
         haystack.includes('protein') ||
+        haystack.includes('produce') ||
+        haystack.includes('pharma') ||
+        haystack.includes('biologics') ||
         haystack.includes('gdp') ||
+        haystack.includes('thermal') ||
+        haystack.includes('spoilage') ||
         (term && haystack.includes(term));
 
-      if (isColdChainDoc || protocols.length < 4) {
+      if (isColdChainDoc) {
+        rawPagesForPolicy.push({ id: p.id, title, storageHtml });
         protocols.push({
           id: p.id,
           title,
           spaceId: p.spaceId,
           excerpt: plain.slice(0, 260),
-          matchedKeyword: isColdChainDoc
+          matchedKeyword: true
         });
       }
+    }
+
+    if (rawPagesForPolicy.length > 0) {
+      const parsed = parseConfluenceHaccpOverrides(rawPagesForPolicy);
+      await savePolicyOverrides(parsed);
     }
   } catch {
     // Confluence may not be installed on some single-product test sites.
@@ -137,16 +167,17 @@ export async function searchConfluenceProtocols(keyword = '', { useAppAuth = fal
 /**
  * Creates a Confluence page in storage format if one with the same title does not already exist.
  */
-async function ensureConfluencePage(spaceId, title, htmlBody) {
+async function ensureConfluencePage(spaceId, title, htmlBody, { useAppAuth = false } = {}) {
+  const client = useAppAuth ? api.asApp() : api.asUser();
   try {
-    const listRes = await api.asUser().requestConfluence(route`/wiki/api/v2/spaces/${spaceId}/pages?limit=25`);
+    const listRes = await client.requestConfluence(route`/wiki/api/v2/spaces/${spaceId}/pages?limit=25`);
     if (listRes.ok) {
       const existing = await listRes.json();
       const found = (existing.results || []).find((p) => p.title === title);
       if (found) return { id: found.id, title: found.title, created: false };
     }
 
-    const createRes = await api.asUser().requestConfluence(route`/wiki/api/v2/pages`, {
+    const createRes = await client.requestConfluence(route`/wiki/api/v2/pages`, {
       method: 'POST',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -228,7 +259,7 @@ function buildContingencyAdf({ batch, risk, actionType, summaryNote, protocols }
         content: [
           {
             type: 'text',
-            text: `Thermal Risk Verdict: ${risk.riskLevel} (Score ${risk.riskScore}/100) — ${risk.headline}. Remaining Shelf Life: ${risk.remainingShelfLifeHours}h | Degree-Minutes: ${risk.degreeMinutes} | Cargo Protected: $${risk.roi?.cargoValueUsd?.toLocaleString() || batch.valueUsd}`
+            text: `Thermal Risk Verdict: ${risk.riskLevel} (Score ${risk.riskScore}/100) — ${risk.headline}. Remaining Shelf Life: ${risk.remainingShelfLifeHours}h | Degree-Minutes: ${risk.degreeMinutes} | Cargo Protected: $${risk.roi?.cargoValueUsd?.toLocaleString() || batch.valueUsd} | Policy: ${risk.policyPageTitle || risk.policySource}`
           }
         ]
       },
@@ -236,11 +267,7 @@ function buildContingencyAdf({ batch, risk, actionType, summaryNote, protocols }
         type: 'paragraph',
         content: [
           { type: 'text', text: 'Teamwork Graph Smart Link: ' },
-          {
-            type: 'text',
-            text: smartLink,
-            marks: [{ type: 'link', attrs: { href: smartLink } }]
-          }
+          { type: 'inlineCard', attrs: { url: smartLink } }
         ]
       },
       {
@@ -275,13 +302,73 @@ function buildContingencyAdf({ batch, risk, actionType, summaryNote, protocols }
 }
 
 /**
- * Creates a Jira contingency issue or adds an audit update to an existing linked issue.
+ * Creates a Jira contingency issue or posts an audit update onto an existing linked issue.
  */
-export async function executeJiraContingency({ batch, actionType, projectKey, summaryNote, useAppAuth = false }) {
+export async function executeJiraContingency({
+  batch,
+  actionType,
+  projectKey,
+  summaryNote,
+  useAppAuth = false,
+  forceNewIssue = false
+}) {
   const client = useAppAuth ? api.asApp() : api.asUser();
-  const risk = evaluateBatchRisk(batch);
-  const meta = await getMeta();
-  const overview = await getAtlassianOverview({ useAppAuth });
+  const [policyOverrides, meta, overview] = await Promise.all([
+    getPolicyOverrides(),
+    getMeta(),
+    getAtlassianOverview({ useAppAuth })
+  ]);
+  const risk = evaluateBatchRisk(batch, policyOverrides);
+
+  const normalizedAction = String(actionType || risk.recommendedAction).toUpperCase();
+  const protocols = overview.confluenceProtocols;
+  const dispositionMap = {
+    QUARANTINE_REPLACE: 'QUARANTINED_REPLACED',
+    EXPEDITE_ROUTING: 'EXPEDITED',
+    APPROVE_RELEASE: 'CLEARED'
+  };
+  const nextDisposition = dispositionMap[normalizedAction] || 'DISPATCHED';
+
+  const existingKey = !forceNewIssue && Array.isArray(batch.linkedIssues) ? batch.linkedIssues[0] : null;
+  if (existingKey) {
+    try {
+      const checkRes = await client.requestJira(route`/rest/api/3/issue/${existingKey}?fields=summary,status`);
+      if (checkRes.ok) {
+        const adf = buildContingencyAdf({
+          batch,
+          risk,
+          actionType: normalizedAction,
+          summaryNote,
+          protocols
+        });
+        const commentRes = await client.requestJira(route`/rest/api/3/issue/${existingKey}/comment`, {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ body: adf })
+        });
+        if (commentRes.ok) {
+          const updatedBatch = await linkJiraIssueToBatch(batch.id, existingKey, nextDisposition);
+          const resolvedProj = existingKey.split('-')[0] || projectKey || meta.jiraProjectKey;
+          await appendAudit({
+            type: 'CONTINGENCY_UPDATED',
+            batchId: batch.id,
+            actor: useAppAuth ? 'ColdChain Auto-Dispatch' : 'ColdChain Dispatcher',
+            message: `Updated Jira ${existingKey} with ${normalizedAction} (${risk.riskLevel})`
+          });
+          return {
+            ok: true,
+            issueKey: existingKey,
+            updatedExisting: true,
+            projectKey: resolvedProj,
+            actionType: normalizedAction,
+            batch: updatedBatch
+          };
+        }
+      }
+    } catch {
+      // Linked issue unavailable; fall through to create a fresh ticket.
+    }
+  }
 
   const targetProjectKey = projectKey || meta.jiraProjectKey || overview.projects[0]?.key;
   if (!targetProjectKey) {
@@ -291,8 +378,6 @@ export async function executeJiraContingency({ batch, actionType, projectKey, su
     };
   }
 
-  const normalizedAction = String(actionType || risk.recommendedAction).toUpperCase();
-  const protocols = overview.confluenceProtocols;
   const issueTypeName = await resolveIssueTypeName(targetProjectKey, { useAppAuth });
 
   const summaryPrefix =
@@ -333,17 +418,7 @@ export async function executeJiraContingency({ batch, actionType, projectKey, su
   }
 
   const created = await createRes.json();
-  const dispositionMap = {
-    QUARANTINE_REPLACE: 'QUARANTINED_REPLACED',
-    EXPEDITE_ROUTING: 'EXPEDITED',
-    APPROVE_RELEASE: 'CLEARED'
-  };
-
-  const updatedBatch = await linkJiraIssueToBatch(
-    batch.id,
-    created.key,
-    dispositionMap[normalizedAction] || 'DISPATCHED'
-  );
+  const updatedBatch = await linkJiraIssueToBatch(batch.id, created.key, nextDisposition);
 
   await updateMeta({ jiraProjectKey: targetProjectKey });
   await appendAudit({
@@ -357,6 +432,7 @@ export async function executeJiraContingency({ batch, actionType, projectKey, su
     ok: true,
     issueKey: created.key,
     issueId: created.id,
+    updatedExisting: false,
     projectKey: targetProjectKey,
     actionType: normalizedAction,
     batch: updatedBatch
@@ -427,12 +503,13 @@ export async function seedAtlassianDemoScenario() {
       'Supplier Cold-Chain SLA & Immediate Replacement Matrix',
       `<h2>Supplier SLA & Emergency Dispatch Rules</h2>
        <ul>
-         <li><strong>Lacteos Bajio Express:</strong> 100% replacement dispatch within 90 minutes when excursion exceeds 45 min on CDMX routes.</li>
+         <li><strong>Lacteos Bajio Express:</strong> 100% replacement dispatch within 90 minutes + 25% SLA penalty recovery when excursion exceeds 45 min on CDMX routes.</li>
          <li><strong>Carnicos Occidente ColdLink:</strong> Automatic credit + backup cold-hub reroute if core temperature exceeds 6.0C.</li>
          <li><strong>Branch Kitchen Priority:</strong> Always protect Kitchen-Roma-01 and Kitchen-Polanco-04 peak dinner prep windows first.</li>
        </ul>`
     );
     report.createdPages.push(haccpPage, slaPage);
+    await searchConfluenceProtocols('haccp');
   } else {
     report.warnings.push('No Confluence space found or user lacks Confluence access on this site.');
   }
@@ -474,13 +551,13 @@ export async function seedAtlassianDemoScenario() {
  * Publishes an auditable Confluence HACCP QA Compliance & Excursion Report for a batch.
  */
 export async function publishConfluenceHaccpReport({ batch, summaryNote }) {
-  const overview = await getAtlassianOverview();
+  const [overview, policyOverrides] = await Promise.all([getAtlassianOverview(), getPolicyOverrides()]);
   const space = overview.confluenceSpaces[0];
   if (!space) {
     return { ok: false, error: 'No accessible Confluence space found on this site.' };
   }
 
-  const risk = evaluateBatchRisk(batch);
+  const risk = evaluateBatchRisk(batch, policyOverrides);
   const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
   const title = `ColdChain QA Report: ${batch.id} (${stamp} UTC)`;
   const smartLink = batch.smartLinkUrl || buildSmartLinkUrl(batch.id);

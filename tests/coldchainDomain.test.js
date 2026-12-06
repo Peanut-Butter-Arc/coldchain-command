@@ -4,8 +4,10 @@ import {
   buildSeedBatches,
   buildSmartLinkUrl,
   evaluateBatchRisk,
+  parseConfluenceHaccpOverrides,
   parseQrPayload
 } from '../src/services/coldchainDomain.js';
+import { correlateItemsWithBatch, extractBatchSignals } from '../src/services/teamworkGraph.js';
 
 test('parseQrPayload parses URI, URL, JSON, and raw batch identifiers', () => {
   assert.deepEqual(parseQrPayload('coldchain://lot/lot-mx-402?temp=6.9&cp=Dock-B'), {
@@ -83,4 +85,71 @@ test('evaluateBatchRisk escalates warning batch to CRITICAL upon spike scan', ()
   assert.equal(risk.recommendedAction, 'QUARANTINE_REPLACE');
   assert.ok(risk.degreeMinutes > 0);
   assert.ok(risk.remainingShelfLifeHours < 72);
+});
+
+test('parseConfluenceHaccpOverrides extracts live thresholds and SLA rules that recalculate risk', () => {
+  const overrides = parseConfluenceHaccpOverrides([
+    {
+      title: 'ColdChain HACCP Protocol (HACCP-01)',
+      storageHtml: `
+        <table>
+          <tr><th>Category</th><th>Safe Band</th><th>Critical Ceiling</th><th>Max Excursion</th><th>Mandatory Action</th></tr>
+          <tr><td>Fresh Dairy (HACCP-DAIRY-01)</td><td>0.0C - 3.5C</td><td>6.2C</td><td>25 min</td><td>Quarantine immediately</td></tr>
+        </table>
+      `
+    },
+    {
+      title: 'Supplier Cold-Chain SLA Matrix',
+      storageHtml: `
+        <ul>
+          <li>Lacteos Bajio Express: 40% SLA penalty recovery if excursion breached.</li>
+          <li>Always protect Kitchen-Roma-01 and Kitchen-Polanco-04 first.</li>
+        </ul>
+      `
+    }
+  ]);
+
+  assert.equal(overrides.categories.DAIRY_FRESH.maxTempC, 3.5);
+  assert.equal(overrides.categories.DAIRY_FRESH.criticalTempC, 6.2);
+  assert.equal(overrides.categories.DAIRY_FRESH.maxExcursionMinutes, 25);
+  assert.equal(overrides.slaPenaltyRate, 0.4);
+  assert.deepEqual(overrides.priorityHubs, ['Kitchen-Roma-01', 'Kitchen-Polanco-04']);
+
+  const now = Date.parse('2026-12-06T00:00:00Z');
+  const dairy = buildSeedBatches(now).find((b) => b.id === 'LOT-MX-402');
+  const liveRisk = evaluateBatchRisk(dairy, overrides);
+
+  assert.equal(liveRisk.policySource, 'confluence-live');
+  assert.equal(liveRisk.riskLevel, 'CRITICAL');
+  assert.equal(liveRisk.recommendedAction, 'QUARANTINE_REPLACE');
+  assert.equal(liveRisk.roi.slaPenaltyUsd, Math.round(6400 * 0.4));
+});
+
+test('correlateItemsWithBatch ranks Teamwork Graph items linked to active lot first', () => {
+  const batch = {
+    id: 'LOT-MX-402',
+    supplier: 'Lacteos Bajio Express',
+    productName: 'Artisan Dairy & Creamery Mix',
+    category: 'DAIRY_FRESH',
+    destinationHubs: ['Kitchen-Roma-01', 'Kitchen-Polanco-04'],
+    linkedIssues: ['CLSD-6']
+  };
+
+  const signals = extractBatchSignals(batch);
+  assert.ok(signals.includes('LOT-MX-402'));
+  assert.ok(signals.includes('Kitchen-Roma-01'));
+
+  const correlated = correlateItemsWithBatch(
+    [
+      { id: '1', key: 'OPS-1', summary: 'General office Wi-Fi maintenance', status: 'Open' },
+      { id: '2', key: 'OPS-9', summary: 'Kitchen-Roma-01 peak dinner prep safeguard', status: 'In Progress' },
+      { id: '3', key: 'CLSD-6', summary: 'ColdChain dispatch ticket', status: 'To Do' }
+    ],
+    batch
+  );
+
+  assert.equal(correlated[0].relevance, 'direct');
+  assert.ok(['OPS-9', 'CLSD-6'].includes(correlated[0].key));
+  assert.equal(correlated[2].key, 'OPS-1');
+  assert.equal(correlated[2].relevance, 'workspace');
 });

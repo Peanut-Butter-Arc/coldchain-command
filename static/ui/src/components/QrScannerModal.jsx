@@ -12,10 +12,14 @@ export default function QrScannerModal({ open, defaultBatchId, onClose, onSubmit
 
   const videoRef = useRef(null);
   const streamRef = useRef(null);
+  const rafRef = useRef(null);
 
   useEffect(() => {
-    if (open && defaultBatchId) {
-      setQrInput(`coldchain://lot/${defaultBatchId}`);
+    if (open) {
+      setScanStatus('');
+      if (defaultBatchId) {
+        setQrInput(`coldchain://lot/${defaultBatchId}`);
+      }
     }
   }, [open, defaultBatchId]);
 
@@ -24,6 +28,10 @@ export default function QrScannerModal({ open, defaultBatchId, onClose, onSubmit
   }, []);
 
   const stopCamera = () => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -92,9 +100,9 @@ export default function QrScannerModal({ open, defaultBatchId, onClose, onSubmit
             return;
           }
         }
-        requestAnimationFrame(scanFrame);
+        rafRef.current = requestAnimationFrame(scanFrame);
       };
-      requestAnimationFrame(scanFrame);
+      rafRef.current = requestAnimationFrame(scanFrame);
     } catch {
       setScanStatus('Camera access was blocked by iframe/browser policy. Upload the downloaded QR PNG or use manual input.');
     }

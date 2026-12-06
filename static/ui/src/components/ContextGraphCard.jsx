@@ -13,8 +13,12 @@ export default function ContextGraphCard({ batch, connectedContext }) {
     ...(twg.reportedWorkItems || []),
     ...(twg.spaceWorkItems || [])
   ];
-  const uniqueTwgItems = Array.from(new Map(twgWork.map((w) => [w.key || w.id, w])).values());
+  const uniqueTwgItems = Array.from(new Map(twgWork.map((w) => [w.key || w.id, w])).values()).sort(
+    (a, b) => (b.matchedSignals?.length || 0) - (a.matchedSignals?.length || 0)
+  );
+  const directTwgCount = twg.correlatedCount ?? uniqueTwgItems.filter((i) => i.relevance === 'direct').length;
   const hubs = batch?.destinationHubs || [];
+  const priorityHubSet = new Set((connectedContext?.priorityHubs || []).map((h) => h.toLowerCase()));
 
   const riskColor =
     batch?.risk?.riskLevel === 'CRITICAL'
@@ -37,7 +41,7 @@ export default function ContextGraphCard({ batch, connectedContext }) {
       x: 105,
       y: 190,
       title: 'Teamwork Graph',
-      sub: `${goals.length} goals • ${uniqueTwgItems.length} items`,
+      sub: `${goals.length} goals • ${directTwgCount} direct / ${uniqueTwgItems.length} items`,
       accent: '#5e4db2'
     },
     {
@@ -180,17 +184,31 @@ export default function ContextGraphCard({ batch, connectedContext }) {
 
         {selectedNode === 'twg' && (
           <div>
-            <strong>Teamwork Graph API Signals ({twg.source || 'teamwork-graph-api'})</strong>
+            <strong>
+              Teamwork Graph API Signals ({twg.source || 'teamwork-graph-api'}) — {directTwgCount} matched to {batch?.id}
+            </strong>
             {goals.length > 0 || uniqueTwgItems.length > 0 ? (
               <ul className="mini-list" style={{ marginTop: 6 }}>
                 {goals.slice(0, 4).map((g) => (
                   <li key={g.id}>
                     Goal/Project: <strong>{g.name}</strong> ({g.state})
+                    {g.relevance === 'direct' && (
+                      <>
+                        {' '}
+                        <span className="pill pill-NOMINAL">MATCHED</span>
+                      </>
+                    )}
                   </li>
                 ))}
                 {uniqueTwgItems.slice(0, 5).map((wi) => (
                   <li key={wi.id}>
                     <span className="code-chip">{wi.key}</span> {wi.summary} ({wi.status})
+                    {wi.matchedSignals?.length > 0 && (
+                      <>
+                        {' '}
+                        <span className="pill pill-INFO">Linked: {wi.matchedSignals.join(', ')}</span>
+                      </>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -240,12 +258,17 @@ export default function ContextGraphCard({ batch, connectedContext }) {
           <div>
             <strong>Downstream Receiving Hubs Affected by {batch?.id}</strong>
             <ul className="mini-list" style={{ marginTop: 6 }}>
-              {hubs.map((hub, idx) => (
-                <li key={hub}>
-                  <strong>{hub}</strong> —{' '}
-                  {idx === 0 ? 'PRIORITY-1 (Protect peak prep window first)' : 'Standard cold intake'}
-                </li>
-              ))}
+              {hubs.map((hub) => {
+                const isSlaPriority = priorityHubSet.has(hub.toLowerCase());
+                return (
+                  <li key={hub}>
+                    <strong>{hub}</strong> —{' '}
+                    {isSlaPriority
+                      ? 'SLA PRIORITY (Flagged in Confluence SLA Matrix)'
+                      : 'Downstream cold intake hub'}
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}

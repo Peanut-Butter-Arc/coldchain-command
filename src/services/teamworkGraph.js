@@ -72,7 +72,7 @@ const SPACE_WORK_ITEMS_QUERY = `
  * Fetches connected organizational context via Atlassian Teamwork Graph Curated Queries,
  * gracefully degrading if the site is new or has Preview TWG restrictions.
  */
-export async function fetchTeamworkGraphContext({ accountId, cloudId, projectId }) {
+export async function fetchTeamworkGraphContext({ accountId, cloudId, projectId, batch = null }) {
   const summary = {
     source: 'teamwork-graph-api',
     status: 'connected',
@@ -176,5 +176,84 @@ export async function fetchTeamworkGraphContext({ accountId, cloudId, projectId 
     summary.source = 'jira-confluence-fallback';
   }
 
-  return summary;
+  return correlateSummaryWithBatch(summary, batch);
+}
+
+/**
+ * Correlates Teamwork Graph goals, projects, and work items with a specific cold-chain batch
+ * (batch ID, linked issues, destination hubs, supplier, and product category tokens).
+ */
+export function extractBatchSignals(batch) {
+  if (!batch) return [];
+  const rawTokens = [
+    batch.id,
+    batch.supplier,
+    batch.productName,
+    batch.category?.replace(/_/g, ' '),
+    ...(batch.destinationHubs || []),
+    ...(batch.linkedIssues || [])
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const stopWords = new Set(['and', 'the', 'cold', 'fresh', 'hub', 'units', 'mix', 'cuts', 'kit']);
+  const tokens = rawTokens
+    .replace(/->/g, ' ')
+    .split(/[\s,/()]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 3 && !stopWords.has(t.toLowerCase()));
+
+  return [...new Set(tokens)];
+}
+
+export function correlateItemsWithBatch(items = [], batch) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const signals = extractBatchSignals(batch);
+  const linkedSet = new Set((batch?.linkedIssues || []).map((k) => String(k).toUpperCase()));
+
+  return [...items]
+    .map((item) => {
+      const hay = `${item.key || ''} ${item.name || ''} ${item.summary || ''} ${item.state || ''} ${item.status || ''}`.toLowerCase();
+      const matchedSignals = [];
+
+      if (item.key && linkedSet.has(String(item.key).toUpperCase())) {
+        matchedSignals.push(item.key);
+      }
+      for (const sig of signals) {
+        if (hay.includes(sig.toLowerCase()) && !matchedSignals.includes(sig)) {
+          matchedSignals.push(sig);
+        }
+      }
+
+      return {
+        ...item,
+        relevance: matchedSignals.length > 0 ? 'direct' : 'workspace',
+        matchedSignals
+      };
+    })
+    .sort((a, b) => (b.matchedSignals.length || 0) - (a.matchedSignals.length || 0));
+}
+
+function correlateSummaryWithBatch(summary, batch) {
+  const goalsAndProjects = correlateItemsWithBatch(summary.goalsAndProjects, batch);
+  const assignedWorkItems = correlateItemsWithBatch(summary.assignedWorkItems, batch);
+  const reportedWorkItems = correlateItemsWithBatch(summary.reportedWorkItems, batch);
+  const spaceWorkItems = correlateItemsWithBatch(summary.spaceWorkItems, batch);
+
+  const directMatches = [
+    ...goalsAndProjects,
+    ...assignedWorkItems,
+    ...reportedWorkItems,
+    ...spaceWorkItems
+  ].filter((item) => item.relevance === 'direct');
+
+  return {
+    ...summary,
+    batchId: batch?.id || null,
+    correlatedCount: directMatches.length,
+    goalsAndProjects,
+    assignedWorkItems,
+    reportedWorkItems,
+    spaceWorkItems
+  };
 }

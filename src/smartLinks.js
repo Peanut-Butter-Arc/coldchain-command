@@ -1,5 +1,5 @@
 import { evaluateBatchRisk } from './services/coldchainDomain.js';
-import { getBatch } from './services/storageService.js';
+import { getBatch, getPolicyOverrides } from './services/storageService.js';
 
 /**
  * Resolves ColdChain lot URLs into Teamwork Graph Smart Link entities (schema v2.0)
@@ -7,11 +7,12 @@ import { getBatch } from './services/storageService.js';
  */
 export async function resolveColdChainSmartLink(request) {
   const urls = request?.payload?.urls || [];
-  const entities = await Promise.all(urls.map(resolveSingleUrl));
+  const policyOverrides = await getPolicyOverrides();
+  const entities = await Promise.all(urls.map((url) => resolveSingleUrl(url, policyOverrides)));
   return { entities };
 }
 
-async function resolveSingleUrl(url) {
+async function resolveSingleUrl(url, policyOverrides) {
   const match = String(url || '').match(/\/lot\/([A-Za-z0-9_-]+)/i);
   const batchId = match?.[1];
 
@@ -30,7 +31,7 @@ async function resolveSingleUrl(url) {
     };
   }
 
-  const risk = batch.risk || evaluateBatchRisk(batch);
+  const risk = batch.risk || evaluateBatchRisk(batch, policyOverrides);
   const lastReading = batch.telemetry?.[batch.telemetry.length - 1];
   const updatedAt = lastReading?.timestamp || new Date().toISOString();
 
@@ -42,7 +43,7 @@ async function resolveSingleUrl(url) {
       id: batch.id,
       updateSequenceNumber: Date.now(),
       displayName: `${batch.id} [${risk.riskLevel}] ${batch.productName}`,
-      description: `Live ${risk.currentTempC?.toFixed(1)}C (${risk.minTempC}C-${risk.maxTempC}C) | ${risk.excursionMinutes}m excursion | ${risk.remainingShelfLifeHours}h shelf life | $${risk.roi?.cargoValueUsd?.toLocaleString()} cargo -> ${risk.recommendedAction}`,
+      description: `Live ${risk.currentTempC?.toFixed(1) ?? '--'}C (${risk.minTempC}C-${risk.maxTempC}C) | ${risk.excursionMinutes}m excursion | ${risk.remainingShelfLifeHours}h shelf life | $${risk.roi?.cargoValueUsd?.toLocaleString()} cargo (${risk.policyPageTitle || risk.protocolTag}) -> ${risk.recommendedAction}`,
       url,
       'atlassian:remote-link': {
         type: 'document'

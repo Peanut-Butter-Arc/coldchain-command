@@ -36,6 +36,10 @@ modules:
             statusCode: 400
             contentType: application/json
             body: '{"ok":false,"error":"Invalid lot or telemetry payload"}'
+          - key: unauthorized
+            statusCode: 401
+            contentType: application/json
+            body: '{"ok":false,"error":"Unauthorized or missing ColdChain webhook token"}'
   trigger:
     - key: coldchain-issue-autotriage
       function: issueAutoTriageFn

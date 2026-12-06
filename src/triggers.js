@@ -2,18 +2,21 @@ import { evaluateBatchRisk, parseQrPayload } from './services/coldchainDomain.js
 import {
   appendAudit,
   getBatch,
+  getPolicyOverrides,
   linkJiraIssueToBatch,
-  recordTelemetryReading
+  recordTelemetryReading,
+  verifyWebhookToken
 } from './services/storageService.js';
 import { addJiraComment, executeJiraContingency } from './services/atlassianSync.js';
 
 /**
- * Forge WebTrigger (v2): Instant mobile QR scan & IoT thermal webhook intake.
- * Supports GET (?lot=LOT-MX-402&temp=8.5&cp=Dock-B) and POST JSON payloads.
+ * Forge WebTrigger (v2): Authenticated mobile QR scan & IoT thermal webhook intake.
+ * Supports GET (?token=...&lot=LOT-MX-402&temp=8.5&cp=Dock-B) and POST JSON payloads.
  */
 export async function handleQrIntakeWebhook(request) {
   try {
     const query = request?.queryParameters || {};
+    const headers = request?.headers || {};
     let bodyObj = {};
     if (request?.body) {
       try {
@@ -21,6 +24,18 @@ export async function handleQrIntakeWebhook(request) {
       } catch {
         // Ignore non-JSON body on GET
       }
+    }
+
+    const token =
+      bodyObj.token ||
+      query.token?.[0] ||
+      headers['x-coldchain-token']?.[0] ||
+      headers['X-ColdChain-Token']?.[0] ||
+      '';
+
+    const authorized = await verifyWebhookToken(token);
+    if (!authorized) {
+      return { outputKey: 'unauthorized' };
     }
 
     const rawLot =
@@ -92,7 +107,7 @@ export async function handleQrIntakeWebhook(request) {
 
 /**
  * Forge Event Trigger (avi:jira:created:issue):
- * Automatically links Jira tickets referencing a ColdChain LOT ID and posts HACCP triage context.
+ * Automatically links external Jira tickets referencing a ColdChain LOT ID and posts HACCP triage context.
  */
 export async function handleJiraIssueCreated(event) {
   const issue = event?.issue;
@@ -100,6 +115,11 @@ export async function handleJiraIssueCreated(event) {
   if (!issueKey) return;
 
   const summary = String(issue.fields?.summary || '');
+  const labels = Array.isArray(issue.fields?.labels) ? issue.fields.labels : [];
+  if (labels.includes('coldchain-command') || /^\[COLDCHAIN\b/i.test(summary)) {
+    return;
+  }
+
   const descriptionText = JSON.stringify(issue.fields?.description || '');
   const combined = `${summary} ${descriptionText}`;
 
@@ -110,8 +130,12 @@ export async function handleJiraIssueCreated(event) {
   const { batchId } = parseQrPayload(rawId);
   const batch = await getBatch(batchId);
   if (!batch) return;
+  if (Array.isArray(batch.linkedIssues) && batch.linkedIssues.includes(issueKey)) {
+    return;
+  }
 
-  const risk = batch.risk || evaluateBatchRisk(batch);
+  const policyOverrides = await getPolicyOverrides();
+  const risk = batch.risk || evaluateBatchRisk(batch, policyOverrides);
   await linkJiraIssueToBatch(batch.id, issueKey);
   await appendAudit({
     type: 'AUTO_TRIAGE_TRIGGER',

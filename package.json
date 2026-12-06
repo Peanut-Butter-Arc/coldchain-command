@@ -7,7 +7,7 @@
   "private": true,
   "scripts": {
     "build:ui": "npm --prefix static/ui run build",
-    "test": "node --test tests/*.test.js",
+    "test": "node --experimental-test-module-mocks --test tests/*.test.js",
     "lint": "forge lint"
   },
   "dependencies": {

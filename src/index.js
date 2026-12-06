@@ -11,6 +11,8 @@ import {
   getAuditLog,
   getBatch,
   getMeta,
+  getOrCreateWebhookToken,
+  getPolicyOverrides,
   listBatches,
   recordTelemetryReading,
   resetAndReseedBatches,
@@ -34,15 +36,21 @@ async function buildContextSnapshot({ cloudId, batch, overview }) {
   const twg = await fetchTeamworkGraphContext({
     accountId: targetOverview.user?.accountId,
     cloudId,
-    projectId: firstProjectId
+    projectId: firstProjectId,
+    batch
   });
 
   const batchKeyword = batch?.category?.split('_')?.[0]?.toLowerCase() || 'haccp';
-  const protocols = await searchConfluenceProtocols(batchKeyword);
+  const [protocols, policyOverrides] = await Promise.all([
+    searchConfluenceProtocols(batchKeyword),
+    getPolicyOverrides()
+  ]);
 
   return {
     teamworkGraph: twg,
     confluenceProtocols: protocols.length ? protocols : targetOverview.confluenceProtocols,
+    priorityHubs: policyOverrides?.priorityHubs || [],
+    policySource: policyOverrides?.sourceTitle || null,
     jiraProjects: targetOverview.projects,
     recentIssues: targetOverview.recentIssues,
     confluenceSpaces: targetOverview.confluenceSpaces,
@@ -64,12 +72,17 @@ resolver.define('getDashboardState', async ({ context }) => {
   const issueKey = context?.extension?.issue?.key || null;
   const cloudId = context?.cloudId || null;
 
-  const [batches, auditLog, meta, overview, webhookUrl] = await Promise.all([
+  // Sync overview/Confluence policies first so batches immediately reflect live Confluence edits.
+  const [overview, webhookUrl, webhookToken] = await Promise.all([
+    getAtlassianOverview(),
+    resolveWebhookUrl(),
+    getOrCreateWebhookToken()
+  ]);
+
+  const [batches, auditLog, meta] = await Promise.all([
     listBatches(),
     getAuditLog(),
-    getMeta(),
-    getAtlassianOverview(),
-    resolveWebhookUrl()
+    getMeta()
   ]);
 
   let matchedBatch = issueKey ? await findBatchByIssueKey(issueKey) : null;
@@ -83,6 +96,7 @@ resolver.define('getDashboardState', async ({ context }) => {
     moduleKey: context?.moduleKey || 'coldchain-command-hub',
     issueKey,
     webhookUrl,
+    webhookToken,
     batches,
     matchedBatchId: matchedBatch?.id || null,
     auditLog,
@@ -101,10 +115,12 @@ resolver.define('getBatchContext', async ({ payload, context }) => {
     cloudId: context?.cloudId || null,
     batch
   });
+  const policyOverrides = await getPolicyOverrides();
+  const refreshedBatch = await getBatch(batchId);
   return {
     ok: true,
-    batch,
-    risk: evaluateBatchRisk(batch),
+    batch: refreshedBatch || batch,
+    risk: evaluateBatchRisk(refreshedBatch || batch, policyOverrides),
     connectedContext
   };
 });

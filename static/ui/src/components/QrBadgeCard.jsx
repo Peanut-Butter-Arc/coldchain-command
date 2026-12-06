@@ -1,13 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 
-export default function QrBadgeCard({ batch, webhookUrl }) {
+export default function QrBadgeCard({ batch, webhookUrl, webhookToken }) {
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [mode, setMode] = useState('app');
+  const [webhookPreset, setWebhookPreset] = useState('lookup');
   const [copiedType, setCopiedType] = useState('');
 
+  const tokenParam = webhookToken ? `token=${encodeURIComponent(webhookToken)}&` : '';
+  const tempParam =
+    webhookPreset === 'critical'
+      ? '&temp=8.6'
+      : webhookPreset === 'nominal'
+        ? '&temp=2.9'
+        : '';
   const liveWebhookLink = webhookUrl
-    ? `${webhookUrl}?lot=${encodeURIComponent(batch?.id || '')}&temp=8.6&cp=Mobile-QR-Scan`
+    ? `${webhookUrl}?${tokenParam}lot=${encodeURIComponent(batch?.id || '')}${tempParam}&cp=Mobile-QR-Scan`
     : '';
   const smartLinkUrl = batch?.smartLinkUrl || `https://coldchain-command.app/lot/${batch?.id || ''}`;
   const payloadValue = mode === 'webhook' && liveWebhookLink ? liveWebhookLink : batch?.qrUri || '';
@@ -50,7 +58,7 @@ export default function QrBadgeCard({ batch, webhookUrl }) {
   };
 
   const curlCmd = webhookUrl
-    ? `curl -X POST "${webhookUrl}" -H "Content-Type: application/json" -d "{\\"batchId\\":\\"${batch.id}\\",\\"temperatureC\\":8.6,\\"checkpoint\\":\\"IoT-Dock-Sensor\\"}"`
+    ? `curl -X POST "${webhookUrl}" -H "Content-Type: application/json" -H "x-coldchain-token: ${webhookToken || ''}" -d "{\\"batchId\\":\\"${batch.id}\\",\\"temperatureC\\":8.6,\\"checkpoint\\":\\"IoT-Dock-Sensor\\"}"`
     : '';
 
   return (
@@ -78,6 +86,25 @@ export default function QrBadgeCard({ batch, webhookUrl }) {
             Live Webhook QR
           </button>
         </div>
+      )}
+
+      {mode === 'webhook' && webhookUrl && (
+        <select
+          value={webhookPreset}
+          onChange={(e) => setWebhookPreset(e.target.value)}
+          style={{
+            width: '100%',
+            marginBottom: 8,
+            padding: '4px 6px',
+            fontSize: 11,
+            borderRadius: 6,
+            border: '1px solid #dfe1e6'
+          }}
+        >
+          <option value="lookup">QR Mode: Status Ping (Safe)</option>
+          <option value="nominal">QR Mode: Log Nominal (2.9°C)</option>
+          <option value="critical">QR Mode: Simulate Breach (8.6°C)</option>
+        </select>
       )}
 
       {qrDataUrl ? <img src={qrDataUrl} alt={`QR for ${batch.id}`} /> : <div>Generating QR...</div>}

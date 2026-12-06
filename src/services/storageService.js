@@ -1,13 +1,15 @@
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { kvs } from '@forge/kvs';
 import { buildSeedBatches, evaluateBatchRisk, normalizeBatchId } from './coldchainDomain.js';
 
 const INDEX_KEY = 'coldchain:index';
 const AUDIT_KEY = 'coldchain:audit';
 const META_KEY = 'coldchain:meta';
+const POLICY_KEY = 'coldchain:policies';
 const batchKey = (id) => `coldchain:batch:${normalizeBatchId(id)}`;
 
 /**
- * Ensures baseline demo batches exist in Forge KVS so first-load views are always rich.
+ * Ensures baseline demo batches and per-site webhook token exist in Forge KVS.
  */
 export async function ensureInitialized() {
   let index = await kvs.get(INDEX_KEY);
@@ -32,33 +34,73 @@ export async function ensureInitialized() {
       message: 'Initialized baseline cold-chain telemetry registry (4 active shipments).'
     }
   ]);
-  await kvs.set(META_KEY, { initializedAt: new Date().toISOString(), demoSeededInAtlassian: false });
+  const existingMeta = (await kvs.get(META_KEY)) || {};
+  await kvs.set(META_KEY, {
+    ...existingMeta,
+    initializedAt: new Date().toISOString(),
+    demoSeededInAtlassian: Boolean(existingMeta.demoSeededInAtlassian),
+    webhookToken: existingMeta.webhookToken || generateWebhookToken()
+  });
   return ids;
 }
 
-export async function listBatches() {
-  const ids = await ensureInitialized();
-  const batches = [];
-  for (const id of ids) {
-    const b = await kvs.get(batchKey(id));
-    if (b) {
-      batches.push({ ...b, risk: evaluateBatchRisk(b) });
-    }
+function generateWebhookToken() {
+  return `cc_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+}
+
+export async function getPolicyOverrides() {
+  return (await kvs.get(POLICY_KEY)) || null;
+}
+
+export async function savePolicyOverrides(overrides) {
+  if (!overrides) return null;
+  const hasCategories = overrides.categories && Object.keys(overrides.categories).length > 0;
+  const hasSla = Number.isFinite(overrides.slaPenaltyRate) || (overrides.priorityHubs || []).length > 0;
+  if (!hasCategories && !hasSla) {
+    return getPolicyOverrides();
   }
-  return batches;
+  await kvs.set(POLICY_KEY, overrides);
+  return overrides;
+}
+
+export async function getOrCreateWebhookToken() {
+  const meta = await getMeta();
+  if (meta.webhookToken) {
+    return meta.webhookToken;
+  }
+  const token = generateWebhookToken();
+  await updateMeta({ webhookToken: token });
+  return token;
+}
+
+export async function verifyWebhookToken(candidate) {
+  if (!candidate || typeof candidate !== 'string') return false;
+  const expected = await getOrCreateWebhookToken();
+  const a = Buffer.from(candidate.trim(), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export async function listBatches() {
+  const [ids, policyOverrides] = await Promise.all([ensureInitialized(), getPolicyOverrides()]);
+  const records = await Promise.all(ids.map((id) => kvs.get(batchKey(id))));
+  return records
+    .filter(Boolean)
+    .map((b) => ({ ...b, risk: evaluateBatchRisk(b, policyOverrides) }));
 }
 
 export async function getBatch(batchId) {
   await ensureInitialized();
   const normalized = normalizeBatchId(batchId);
   if (!normalized) return null;
-  const batch = await kvs.get(batchKey(normalized));
+  const [batch, policyOverrides] = await Promise.all([kvs.get(batchKey(normalized)), getPolicyOverrides()]);
   if (!batch) return null;
-  return { ...batch, risk: evaluateBatchRisk(batch) };
+  return { ...batch, risk: evaluateBatchRisk(batch, policyOverrides) };
 }
 
 export async function upsertBatch(batch) {
-  const ids = await ensureInitialized();
+  const [ids, policyOverrides] = await Promise.all([ensureInitialized(), getPolicyOverrides()]);
   const normalized = normalizeBatchId(batch.id);
   const record = { ...batch, id: normalized, qrUri: batch.qrUri || `coldchain://lot/${normalized}` };
   await kvs.set(batchKey(normalized), record);
@@ -66,11 +108,11 @@ export async function upsertBatch(batch) {
   if (!ids.includes(normalized)) {
     await kvs.set(INDEX_KEY, [normalized, ...ids]);
   }
-  return { ...record, risk: evaluateBatchRisk(record) };
+  return { ...record, risk: evaluateBatchRisk(record, policyOverrides) };
 }
 
 export async function recordTelemetryReading({ batchId, temperatureC, checkpoint, notes, actor = 'Operator QR Scan' }) {
-  await ensureInitialized();
+  const [, policyOverrides] = await Promise.all([ensureInitialized(), getPolicyOverrides()]);
   const normalized = normalizeBatchId(batchId);
   let batch = await kvs.get(batchKey(normalized));
 
@@ -101,7 +143,7 @@ export async function recordTelemetryReading({ batchId, temperatureC, checkpoint
   };
 
   batch.telemetry = [...(batch.telemetry || []), entry].slice(-30);
-  const risk = evaluateBatchRisk(batch);
+  const risk = evaluateBatchRisk(batch, policyOverrides);
   if (risk.riskLevel === 'CRITICAL') {
     batch.disposition = 'ACTION_REQUIRED';
   }
@@ -138,7 +180,12 @@ export async function findBatchByIssueKey(issueKey) {
 }
 
 export async function resetAndReseedBatches() {
+  const existingIds = (await kvs.get(INDEX_KEY)) || [];
   const seeds = buildSeedBatches();
+  const seedIdSet = new Set(seeds.map((s) => s.id));
+  const staleIds = existingIds.filter((id) => !seedIdSet.has(id));
+  await Promise.all(staleIds.map((id) => kvs.delete(batchKey(id)).catch(() => {})));
+
   const ids = [];
   for (const batch of seeds) {
     await kvs.set(batchKey(batch.id), batch);
