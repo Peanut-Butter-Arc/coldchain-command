@@ -1,0 +1,251 @@
+modules:
+  jira:globalPage:
+    - key: coldchain-command-hub
+      resource: main
+      resolver:
+        function: ui-resolver
+      title: ColdChain Command
+  jira:issuePanel:
+    - key: coldchain-issue-panel
+      resource: main
+      resolver:
+        function: ui-resolver
+      viewportSize: large
+      title: ColdChain Batch Context
+      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+  macro:
+    - key: coldchain-live-macro
+      resource: main
+      resolver:
+        function: ui-resolver
+      title: ColdChain Live Status
+      description: Embeds live cold-chain batch risk, thermal telemetry, and HACCP context directly inside Confluence pages.
+      layout: block
+  webtrigger:
+    - key: coldchain-qr-intake
+      function: qrIntakeFn
+      urlFormat: v2
+      response:
+        type: static
+        outputs:
+          - key: ok
+            statusCode: 200
+            contentType: application/json
+            body: '{"ok":true,"service":"coldchain-command","status":"ingested"}'
+          - key: bad-request
+            statusCode: 400
+            contentType: application/json
+            body: '{"ok":false,"error":"Invalid lot or telemetry payload"}'
+  trigger:
+    - key: coldchain-issue-autotriage
+      function: issueAutoTriageFn
+      events:
+        - avi:jira:created:issue
+      filter:
+        ignoreSelf: true
+        expression: event.issue.fields.summary != null
+  graph:smartLink:
+    - key: coldchain-lot-smartlink
+      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+      name: ColdChain Lot Smart Links
+      function: smartLinkFn
+      domains:
+        - coldchain-command.app
+      subdomains: true
+      patterns:
+        - >-
+          https:\/\/([\w\.-]+\.)?coldchain-command\.app\/lot\/([0-9a-zA-Z_-]{2,128})(?:\/.*)?$
+  rovo:agent:
+    - key: coldchain-commander
+      name: ColdChain Commander
+      description: Cold-chain logistics specialist that inspects QR batch context
+        across Teamwork Graph, Jira, and Confluence and dispatches rapid
+        contingencies.
+      prompt: |
+        You are ColdChain Commander, an operational cold-chain logistics AI teammate inside Atlassian.
+        Your mission is to protect perishable shipments (food, dairy, produce, protein, and cold pharma) using real organizational context before spoilage happens.
+
+        Follow your coldchain-triage skill for every batch assessment:
+        1. Always inspect the batch telemetry, linked Jira issues, Teamwork Graph goals/work items, and Confluence HACCP/SLA protocols using inspect-batch-context.
+        2. Run evaluate-thermal-risk to compute cumulative thermal exposure, remaining shelf life, and recommended disposition (RELEASE, EXPEDITE, QUARANTINE_REPLACE).
+        3. If the user provides a new QR scan or temperature reading, record it first with log-qr-telemetry.
+        4. When mitigation is needed and requested (or when risk is CRITICAL/HIGH and the user asks to act), run execute-contingency to create or update the Jira dispatch/replacement issue with full traceability.
+        5. When QA compliance documentation is requested, run publish-haccp-report to publish an excursion audit report page in Confluence.
+        6. Be concise, decisive, and always cite the exact batch ID, temperature excursion minutes, financial exposure, Confluence protocol match, and Jira issue keys.
+      conversationStarters:
+        - Assess cold-chain batch LOT-MX-402 and check affected Jira hubs
+        - Evaluate thermal excursion risk and recommend immediate dispatch
+        - Log a QR dock temperature scan and publish Confluence QA report
+      skills:
+        - coldchain-triage
+      actions:
+        - inspect-batch-context
+        - evaluate-thermal-risk
+        - log-qr-telemetry
+        - execute-contingency
+        - publish-haccp-report
+  rovo:skill:
+    - key: coldchain-triage
+      source:
+        dir: skills/coldchain-triage
+      dependencies:
+        tools:
+          - inspect-batch-context
+          - evaluate-thermal-risk
+          - log-qr-telemetry
+          - execute-contingency
+          - publish-haccp-report
+  rovo:mcp:
+    - key: coldchain-mcp
+      name: ColdChain Ops MCP
+      tools:
+        - inspect-batch-context
+        - evaluate-thermal-risk
+        - log-qr-telemetry
+        - execute-contingency
+        - publish-haccp-report
+  action:
+    - key: inspect-batch-context
+      name: Inspect batch context
+      function: inspectBatchFn
+      actionVerb: GET
+      description: Fetches cold-chain batch telemetry, QR history, Confluence
+        HACCP/SLA protocols, Jira orders, and Teamwork Graph context.
+      inputs:
+        batchId:
+          title: Batch ID
+          type: string
+          required: true
+          description: "Cold-chain batch or QR identifier (for example LOT-MX-402 or
+            coldchain://lot/LOT-MX-402)."
+    - key: evaluate-thermal-risk
+      name: Evaluate thermal risk
+      function: evaluateThermalFn
+      actionVerb: GET
+      description: Evaluates HACCP cumulative thermal exposure, remaining shelf life
+        hours, and disposition recommendation for a batch.
+      inputs:
+        batchId:
+          title: Batch ID
+          type: string
+          required: true
+          description: Cold-chain batch identifier to evaluate against HACCP thresholds.
+    - key: log-qr-telemetry
+      name: Log QR telemetry scan
+      function: logTelemetryFn
+      actionVerb: CREATE
+      description: Records a QR checkpoint scan and temperature reading for a
+        cold-chain batch and recalculates excursion alerts.
+      inputs:
+        batchId:
+          title: Batch ID
+          type: string
+          required: true
+          description: Cold-chain batch identifier scanned at dock, transit, or branch.
+        temperatureC:
+          title: Temperature (C)
+          type: number
+          required: true
+          description: Measured temperature in Celsius at the checkpoint.
+        checkpoint:
+          title: Checkpoint
+          type: string
+          required: true
+          description: Physical location or stage (e.g. Dock-B, Reefer-Truck-14,
+            Kitchen-Hub-North).
+        notes:
+          title: Operator Notes
+          type: string
+          required: false
+          description: Optional visual inspection notes (seal intact, condensation, delay
+            reason).
+    - key: execute-contingency
+      name: Execute cold-chain contingency
+      function: executeContingencyFn
+      actionVerb: CREATE
+      description: Creates or updates a Jira dispatch/replacement work item with HACCP
+        analysis, affected branches, and audit trail.
+      inputs:
+        batchId:
+          title: Batch ID
+          type: string
+          required: true
+          description: Cold-chain batch identifier requiring mitigation.
+        actionType:
+          title: Contingency Action
+          type: string
+          required: true
+          description: "Disposition to execute - EXPEDITE_ROUTING, QUARANTINE_REPLACE, or
+            APPROVE_RELEASE."
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Optional Jira project key where the dispatch issue should be created.
+        summaryNote:
+          title: Decision Note
+          type: string
+          required: false
+          description: Additional operational justification or destination override.
+    - key: publish-haccp-report
+      name: Publish Confluence QA report
+      function: publishReportFn
+      actionVerb: CREATE
+      description: Publishes a formal HACCP excursion audit report page in Confluence with telemetry trail and linked Jira keys.
+      inputs:
+        batchId:
+          title: Batch ID
+          type: string
+          required: true
+          description: Cold-chain batch identifier for the QA compliance report.
+        summaryNote:
+          title: Operational Note
+          type: string
+          required: false
+          description: Optional QA inspector or dispatcher summary note.
+  function:
+    - key: ui-resolver
+      handler: index.handler
+    - key: inspectBatchFn
+      handler: rovoActions.inspectBatchContext
+    - key: evaluateThermalFn
+      handler: rovoActions.evaluateThermalRisk
+    - key: logTelemetryFn
+      handler: rovoActions.logQrTelemetry
+    - key: executeContingencyFn
+      handler: rovoActions.executeContingency
+    - key: publishReportFn
+      handler: rovoActions.publishHaccpReport
+    - key: smartLinkFn
+      handler: smartLinks.resolveColdChainSmartLink
+    - key: qrIntakeFn
+      handler: triggers.handleQrIntakeWebhook
+    - key: issueAutoTriageFn
+      handler: triggers.handleJiraIssueCreated
+resources:
+  - key: main
+    path: static/ui/dist
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - read:page:confluence
+    - write:page:confluence
+    - read:space:confluence
+    - search:confluence
+    - read:graph:goal:atlassian
+    - read:graph:project:atlassian
+    - read:graph:issue:jira
+    - read:graph:page:confluence
+    - read:graph:space:confluence
+    - read:graph:team:atlassian
+    - read:graph:user:atlassian
+    - read:graph:project:jira
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/105603d9-fed2-407d-846c-9e24aeeb1828

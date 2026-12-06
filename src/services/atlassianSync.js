@@ -1,0 +1,545 @@
+import api, { route } from '@forge/api';
+import { buildSmartLinkUrl, evaluateBatchRisk, normalizeBatchId } from './coldchainDomain.js';
+import { appendAudit, getMeta, linkJiraIssueToBatch, listBatches, updateMeta } from './storageService.js';
+
+/**
+ * Fetches current Atlassian user, Jira projects, and recent ColdChain-related Jira issues.
+ */
+export async function getAtlassianOverview({ useAppAuth = false } = {}) {
+  const client = useAppAuth ? api.asApp() : api.asUser();
+  const result = {
+    user: null,
+    projects: [],
+    recentIssues: [],
+    confluenceSpaces: [],
+    confluenceProtocols: [],
+    errors: []
+  };
+
+  if (!useAppAuth) {
+    try {
+      const meRes = await client.requestJira(route`/rest/api/3/myself`);
+      if (meRes.ok) {
+        result.user = await meRes.json();
+      } else {
+        result.errors.push(`Jira /myself HTTP ${meRes.status}`);
+      }
+    } catch (err) {
+      result.errors.push(`Jira /myself error: ${err.message}`);
+    }
+  }
+
+  try {
+    const projRes = await client.requestJira(route`/rest/api/3/project/search?maxResults=15`);
+    if (projRes.ok) {
+      const projJson = await projRes.json();
+      result.projects = (projJson.values || []).map((p) => ({
+        id: p.id,
+        key: p.key,
+        name: p.name,
+        projectTypeKey: p.projectTypeKey
+      }));
+    }
+  } catch (err) {
+    result.errors.push(`Jira projects error: ${err.message}`);
+  }
+
+  try {
+    const jqlRes = await client.requestJira(route`/rest/api/3/search/jql`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jql: 'ORDER BY updated DESC',
+        fields: ['summary', 'status', 'priority', 'labels', 'project', 'updated'],
+        maxResults: 12
+      })
+    });
+    if (jqlRes.ok) {
+      const jqlJson = await jqlRes.json();
+      result.recentIssues = (jqlJson.issues || []).map((iss) => ({
+        id: iss.id,
+        key: iss.key,
+        summary: iss.fields?.summary || '',
+        status: iss.fields?.status?.name || 'Open',
+        priority: iss.fields?.priority?.name || 'Medium',
+        labels: iss.fields?.labels || [],
+        projectKey: iss.fields?.project?.key || ''
+      }));
+    }
+  } catch (err) {
+    result.errors.push(`Jira JQL error: ${err.message}`);
+  }
+
+  try {
+    const spaceRes = await client.requestConfluence(route`/wiki/api/v2/spaces?limit=10`);
+    if (spaceRes.ok) {
+      const spaceJson = await spaceRes.json();
+      result.confluenceSpaces = (spaceJson.results || []).map((s) => ({
+        id: s.id,
+        key: s.key,
+        name: s.name
+      }));
+    }
+  } catch (err) {
+    result.errors.push(`Confluence spaces error: ${err.message}`);
+  }
+
+  result.confluenceProtocols = await searchConfluenceProtocols('', { useAppAuth });
+  return result;
+}
+
+/**
+ * Retrieves Confluence pages matching HACCP / Cold Chain / SLA protocols.
+ */
+export async function searchConfluenceProtocols(keyword = '', { useAppAuth = false } = {}) {
+  const client = useAppAuth ? api.asApp() : api.asUser();
+  const protocols = [];
+  try {
+    const res = await client.requestConfluence(route`/wiki/api/v2/pages?limit=25&body-format=storage`);
+    if (!res.ok) return protocols;
+
+    const json = await res.json();
+    const pages = json.results || [];
+    const term = String(keyword || '').toLowerCase();
+
+    for (const p of pages) {
+      const title = p.title || '';
+      const storageHtml = p.body?.storage?.value || '';
+      const plain = stripHtml(storageHtml);
+      const haystack = `${title} ${plain}`.toLowerCase();
+
+      const isColdChainDoc =
+        haystack.includes('haccp') ||
+        haystack.includes('coldchain') ||
+        haystack.includes('cold chain') ||
+        haystack.includes('sla') ||
+        haystack.includes('dairy') ||
+        haystack.includes('protein') ||
+        haystack.includes('gdp') ||
+        (term && haystack.includes(term));
+
+      if (isColdChainDoc || protocols.length < 4) {
+        protocols.push({
+          id: p.id,
+          title,
+          spaceId: p.spaceId,
+          excerpt: plain.slice(0, 260),
+          matchedKeyword: isColdChainDoc
+        });
+      }
+    }
+  } catch {
+    // Confluence may not be installed on some single-product test sites.
+  }
+  return protocols.slice(0, 8);
+}
+
+/**
+ * Creates a Confluence page in storage format if one with the same title does not already exist.
+ */
+async function ensureConfluencePage(spaceId, title, htmlBody) {
+  try {
+    const listRes = await api.asUser().requestConfluence(route`/wiki/api/v2/spaces/${spaceId}/pages?limit=25`);
+    if (listRes.ok) {
+      const existing = await listRes.json();
+      const found = (existing.results || []).find((p) => p.title === title);
+      if (found) return { id: found.id, title: found.title, created: false };
+    }
+
+    const createRes = await api.asUser().requestConfluence(route`/wiki/api/v2/pages`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        spaceId: String(spaceId),
+        status: 'current',
+        title,
+        body: {
+          representation: 'storage',
+          value: htmlBody
+        }
+      })
+    });
+    if (createRes.ok) {
+      const created = await createRes.json();
+      return { id: created.id, title: created.title, created: true };
+    }
+    return { error: `Confluence page create HTTP ${createRes.status}` };
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+/**
+ * Discovers a writable issue type for a Jira project.
+ */
+async function resolveIssueTypeName(projectKey, { useAppAuth = false } = {}) {
+  const client = useAppAuth ? api.asApp() : api.asUser();
+  try {
+    const metaRes = await client.requestJira(
+      route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes`
+    );
+    if (metaRes.ok) {
+      const meta = await metaRes.json();
+      const types = meta.issueTypes || meta.values || [];
+      const nonSubtask = types.filter((t) => !t.subtask);
+      const preferred = nonSubtask.find((t) => /task|incident|story|bug|service/i.test(t.name));
+      return (preferred || nonSubtask[0])?.name || 'Task';
+    }
+  } catch {
+    // Fallback to Task
+  }
+  return 'Task';
+}
+
+/**
+ * Builds rich Atlassian Document Format (ADF) body for Jira dispatch / replacement tickets.
+ */
+function buildContingencyAdf({ batch, risk, actionType, summaryNote, protocols }) {
+  const smartLink = batch.smartLinkUrl || buildSmartLinkUrl(batch.id);
+  const protocolSummary = protocols?.length
+    ? protocols.map((p) => `- ${p.title}: ${p.excerpt.slice(0, 140)}...`).join('\n')
+    : `- ${risk.protocolTag}: Maintain ${risk.minTempC}C to ${risk.maxTempC}C (max excursion ${risk.maxExcursionMinutes} min).`;
+
+  const telemetryLines = (batch.telemetry || [])
+    .slice(-6)
+    .map((t) => `${t.timestamp.slice(11, 16)} UTC | ${t.temperatureC.toFixed(1)}C | ${t.checkpoint} (${t.notes})`)
+    .join('\n');
+
+  return {
+    type: 'doc',
+    version: 1,
+    content: [
+      {
+        type: 'heading',
+        attrs: { level: 2 },
+        content: [{ type: 'text', text: `ColdChain Disposition: ${actionType} (${batch.id})` }]
+      },
+      {
+        type: 'paragraph',
+        content: [
+          {
+            type: 'text',
+            text: `Product: ${batch.productName} | Supplier: ${batch.supplier} | Route: ${batch.route} | Affected Hubs: ${(batch.destinationHubs || []).join(', ')}`
+          }
+        ]
+      },
+      {
+        type: 'paragraph',
+        content: [
+          {
+            type: 'text',
+            text: `Thermal Risk Verdict: ${risk.riskLevel} (Score ${risk.riskScore}/100) — ${risk.headline}. Remaining Shelf Life: ${risk.remainingShelfLifeHours}h | Degree-Minutes: ${risk.degreeMinutes} | Cargo Protected: $${risk.roi?.cargoValueUsd?.toLocaleString() || batch.valueUsd}`
+          }
+        ]
+      },
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'Teamwork Graph Smart Link: ' },
+          {
+            type: 'text',
+            text: smartLink,
+            marks: [{ type: 'link', attrs: { href: smartLink } }]
+          }
+        ]
+      },
+      {
+        type: 'heading',
+        attrs: { level: 3 },
+        content: [{ type: 'text', text: 'Confluence HACCP & Supplier SLA Context' }]
+      },
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: protocolSummary }]
+      },
+      {
+        type: 'heading',
+        attrs: { level: 3 },
+        content: [{ type: 'text', text: 'Recent QR Telemetry Trail' }]
+      },
+      {
+        type: 'codeBlock',
+        attrs: { language: 'text' },
+        content: [{ type: 'text', text: telemetryLines || 'No scans recorded' }]
+      },
+      ...(summaryNote
+        ? [
+            {
+              type: 'paragraph',
+              content: [{ type: 'text', text: `Operator / Rovo Decision Note: ${summaryNote}` }]
+            }
+          ]
+        : [])
+    ]
+  };
+}
+
+/**
+ * Creates a Jira contingency issue or adds an audit update to an existing linked issue.
+ */
+export async function executeJiraContingency({ batch, actionType, projectKey, summaryNote, useAppAuth = false }) {
+  const client = useAppAuth ? api.asApp() : api.asUser();
+  const risk = evaluateBatchRisk(batch);
+  const meta = await getMeta();
+  const overview = await getAtlassianOverview({ useAppAuth });
+
+  const targetProjectKey = projectKey || meta.jiraProjectKey || overview.projects[0]?.key;
+  if (!targetProjectKey) {
+    return {
+      ok: false,
+      error: 'No accessible Jira project found on this site. Please create a Jira project first.'
+    };
+  }
+
+  const normalizedAction = String(actionType || risk.recommendedAction).toUpperCase();
+  const protocols = overview.confluenceProtocols;
+  const issueTypeName = await resolveIssueTypeName(targetProjectKey, { useAppAuth });
+
+  const summaryPrefix =
+    normalizedAction === 'QUARANTINE_REPLACE'
+      ? `[COLDCHAIN CRITICAL] Quarantine & Immediate Replacement: ${batch.id}`
+      : normalizedAction === 'EXPEDITE_ROUTING'
+        ? `[COLDCHAIN EXPEDITE] Priority Dock Unload & Cold Transfer: ${batch.id}`
+        : `[COLDCHAIN CLEARED] Release Approved (${risk.protocolTag}): ${batch.id}`;
+
+  const payload = {
+    fields: {
+      project: { key: targetProjectKey },
+      summary: `${summaryPrefix} — ${batch.productName}`,
+      issuetype: { name: issueTypeName },
+      labels: ['coldchain-command', normalizeBatchId(batch.id), risk.riskLevel.toLowerCase()],
+      description: buildContingencyAdf({
+        batch,
+        risk,
+        actionType: normalizedAction,
+        summaryNote,
+        protocols
+      })
+    }
+  };
+
+  const createRes = await client.requestJira(route`/rest/api/3/issue`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (!createRes.ok) {
+    const errText = await createRes.text();
+    return {
+      ok: false,
+      error: `Jira issue create failed (${createRes.status}): ${errText}`
+    };
+  }
+
+  const created = await createRes.json();
+  const dispositionMap = {
+    QUARANTINE_REPLACE: 'QUARANTINED_REPLACED',
+    EXPEDITE_ROUTING: 'EXPEDITED',
+    APPROVE_RELEASE: 'CLEARED'
+  };
+
+  const updatedBatch = await linkJiraIssueToBatch(
+    batch.id,
+    created.key,
+    dispositionMap[normalizedAction] || 'DISPATCHED'
+  );
+
+  await updateMeta({ jiraProjectKey: targetProjectKey });
+  await appendAudit({
+    type: 'CONTINGENCY_DISPATCHED',
+    batchId: batch.id,
+    actor: useAppAuth ? 'ColdChain Auto-Dispatch' : 'ColdChain Dispatcher',
+    message: `Executed ${normalizedAction} -> created Jira ${created.key} in ${targetProjectKey}`
+  });
+
+  return {
+    ok: true,
+    issueKey: created.key,
+    issueId: created.id,
+    projectKey: targetProjectKey,
+    actionType: normalizedAction,
+    batch: updatedBatch
+  };
+}
+
+/**
+ * Posts a plain ADF comment to an existing Jira issue.
+ */
+export async function addJiraComment({ issueKey, text, useAppAuth = false }) {
+  const client = useAppAuth ? api.asApp() : api.asUser();
+  try {
+    const res = await client.requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        body: {
+          type: 'doc',
+          version: 1,
+          content: [
+            {
+              type: 'paragraph',
+              content: [{ type: 'text', text }]
+            }
+          ]
+        }
+      })
+    });
+    return { ok: res.ok, status: res.status };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+/**
+ * Seeds Confluence HACCP/SLA docs and linked Jira delivery tickets on the current Atlassian site
+ * so judges can test the end-to-end Teamwork Graph + Confluence + Jira + Rovo workflow in one click.
+ */
+export async function seedAtlassianDemoScenario() {
+  const overview = await getAtlassianOverview();
+  const batches = await listBatches();
+  const report = {
+    jiraProjectKey: null,
+    confluenceSpaceKey: null,
+    createdPages: [],
+    createdIssues: [],
+    warnings: []
+  };
+
+  const space = overview.confluenceSpaces[0];
+  if (space) {
+    report.confluenceSpaceKey = space.key;
+    const haccpPage = await ensureConfluencePage(
+      space.id,
+      'ColdChain HACCP Protocol: Dairy, Protein & Produce (HACCP-01)',
+      `<h2>Cold-Chain Thermal Safety Matrix</h2>
+       <p>Applies to all ColdChain Command QR-tracked refrigerated shipments feeding central kitchens and branch hubs.</p>
+       <table>
+         <tr><th>Category</th><th>Safe Band</th><th>Critical Ceiling</th><th>Max Excursion</th><th>Mandatory Action</th></tr>
+         <tr><td>Fresh Dairy (HACCP-DAIRY-01)</td><td>0.0C - 4.0C</td><td>7.5C</td><td>45 min</td><td>Expedite if warning; Quarantine + replace supplier batch if breached</td></tr>
+         <tr><td>Chilled Protein (HACCP-PROTEIN-02)</td><td>-1.5C - 3.0C</td><td>6.0C</td><td>30 min</td><td>Zero tolerance over 6.0C; immediate quarantine and SLA claim</td></tr>
+         <tr><td>Fresh Produce (HACCP-PRODUCE-03)</td><td>1.0C - 6.0C</td><td>10.0C</td><td>90 min</td><td>Prioritize first-out branch distribution</td></tr>
+         <tr><td>Cold Biologics (GDP-PHARMA-04)</td><td>2.0C - 8.0C</td><td>10.5C</td><td>20 min</td><td>Immediate cold-vault transfer & QA pharmacist sign-off</td></tr>
+       </table>`
+    );
+    const slaPage = await ensureConfluencePage(
+      space.id,
+      'Supplier Cold-Chain SLA & Immediate Replacement Matrix',
+      `<h2>Supplier SLA & Emergency Dispatch Rules</h2>
+       <ul>
+         <li><strong>Lacteos Bajio Express:</strong> 100% replacement dispatch within 90 minutes when excursion exceeds 45 min on CDMX routes.</li>
+         <li><strong>Carnicos Occidente ColdLink:</strong> Automatic credit + backup cold-hub reroute if core temperature exceeds 6.0C.</li>
+         <li><strong>Branch Kitchen Priority:</strong> Always protect Kitchen-Roma-01 and Kitchen-Polanco-04 peak dinner prep windows first.</li>
+       </ul>`
+    );
+    report.createdPages.push(haccpPage, slaPage);
+  } else {
+    report.warnings.push('No Confluence space found or user lacks Confluence access on this site.');
+  }
+
+  const project = overview.projects[0];
+  if (project) {
+    report.jiraProjectKey = project.key;
+    await updateMeta({
+      jiraProjectKey: project.key,
+      confluenceSpaceKey: space?.key || null,
+      demoSeededInAtlassian: true,
+      lastSeededAt: new Date().toISOString()
+    });
+
+    const targetBatches = batches.filter((b) => b.id === 'LOT-MX-402' || b.id === 'LOT-GDL-819');
+    for (const b of targetBatches) {
+      if (!b.linkedIssues || b.linkedIssues.length === 0) {
+        const res = await executeJiraContingency({
+          batch: b,
+          actionType: b.risk.recommendedAction,
+          projectKey: project.key,
+          summaryNote: 'Automated cold-chain traceability handoff triggered upon dock-gate thermal telemetry.'
+        });
+        if (res.ok) {
+          report.createdIssues.push(res.issueKey);
+        } else {
+          report.warnings.push(res.error);
+        }
+      }
+    }
+  } else {
+    report.warnings.push('No Jira project found on this site. Create one Jira project so ColdChain can dispatch tickets.');
+  }
+
+  return report;
+}
+
+/**
+ * Publishes an auditable Confluence HACCP QA Compliance & Excursion Report for a batch.
+ */
+export async function publishConfluenceHaccpReport({ batch, summaryNote }) {
+  const overview = await getAtlassianOverview();
+  const space = overview.confluenceSpaces[0];
+  if (!space) {
+    return { ok: false, error: 'No accessible Confluence space found on this site.' };
+  }
+
+  const risk = evaluateBatchRisk(batch);
+  const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  const title = `ColdChain QA Report: ${batch.id} (${stamp} UTC)`;
+  const smartLink = batch.smartLinkUrl || buildSmartLinkUrl(batch.id);
+
+  const rows = (batch.telemetry || [])
+    .slice(-10)
+    .map(
+      (t) =>
+        `<tr><td>${escapeXml(t.timestamp)}</td><td>${Number(t.temperatureC).toFixed(1)}C</td><td>${escapeXml(t.checkpoint)}</td><td>${escapeXml(t.notes)}</td></tr>`
+    )
+    .join('');
+
+  const html = `
+    <h2>ColdChain Compliance &amp; Excursion Assessment</h2>
+    <p><strong>Batch:</strong> ${escapeXml(batch.id)} &mdash; ${escapeXml(batch.productName)}<br/>
+       <strong>Supplier:</strong> ${escapeXml(batch.supplier)} | <strong>Route:</strong> ${escapeXml(batch.route)}<br/>
+       <strong>Risk Verdict:</strong> ${escapeXml(risk.riskLevel)} (${risk.riskScore}/100) &mdash; ${escapeXml(risk.recommendedAction)}<br/>
+       <strong>Cargo Protected:</strong> $${risk.roi?.cargoValueUsd?.toLocaleString() || batch.valueUsd} | <strong>SLA Exposure:</strong> $${risk.roi?.slaPenaltyUsd?.toLocaleString() || 0}<br/>
+       <strong>Linked Jira Work Items:</strong> ${escapeXml((batch.linkedIssues || []).join(', ') || 'None yet')}<br/>
+       <strong>Smart Link:</strong> <a href="${escapeXml(smartLink)}">${escapeXml(smartLink)}</a></p>
+    ${summaryNote ? `<p><strong>Operational Note:</strong> ${escapeXml(summaryNote)}</p>` : ''}
+    <h3>Thermal Telemetry Audit Trail</h3>
+    <table>
+      <tr><th>Timestamp</th><th>Temperature</th><th>Checkpoint</th><th>Notes</th></tr>
+      ${rows}
+    </table>`;
+
+  const created = await ensureConfluencePage(space.id, title, html);
+  if (created.error) {
+    return { ok: false, error: created.error };
+  }
+
+  await appendAudit({
+    type: 'CONFLUENCE_QA_REPORT',
+    batchId: batch.id,
+    actor: 'ColdChain Commander',
+    message: `Published Confluence QA report "${title}" in space ${space.key}`
+  });
+
+  return {
+    ok: true,
+    pageId: created.id,
+    title: created.title,
+    spaceKey: space.key,
+    spaceId: space.id
+  };
+}
+
+function escapeXml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function stripHtml(html) {
+  return String(html || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
