@@ -11,6 +11,8 @@ const RISK_ORDER = { CRITICAL: 0, WARNING: 1, NOMINAL: 2 };
 export default function App() {
   const [state, setState] = useState(null);
   const [bridgeModuleKey, setBridgeModuleKey] = useState(null);
+  const [isConfiguringMacro, setIsConfiguringMacro] = useState(false);
+  const [macroConfigBatchId, setMacroConfigBatchId] = useState('LOT-MX-402');
   const [selectedId, setSelectedId] = useState(null);
   const [selectedContext, setSelectedContext] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -31,10 +33,17 @@ export default function App() {
       if (ctx?.moduleKey) {
         setBridgeModuleKey(ctx.moduleKey);
       }
+      if (ctx?.extension?.isConfiguring) {
+        setIsConfiguringMacro(true);
+      }
       const data = await invoke('getDashboardState');
       setState(data);
       setSelectedContext(data.connectedContext);
 
+      const configuredId = ctx?.extension?.config?.batchId || data.configuredBatchId;
+      if (configuredId) {
+        setMacroConfigBatchId(configuredId);
+      }
       const defaultBatch = data.matchedBatchId || data.batches?.[0]?.id || null;
       setSelectedId((prev) => (prev && data.batches?.some((b) => b.id === prev) ? prev : defaultBatch));
       if (data.connectedContext?.jiraProjects?.[0]?.key) {
@@ -96,6 +105,7 @@ export default function App() {
       setState((prev) => ({
         ...prev,
         batches: res.batches || prev.batches,
+        batchTokens: res.batchTokens || prev.batchTokens,
         auditLog: res.auditLog || prev.auditLog
       }));
       if (res.batch?.id) {
@@ -120,6 +130,7 @@ export default function App() {
       setState((prev) => ({
         ...prev,
         batches: res.batches || prev.batches,
+        batchTokens: res.batchTokens || prev.batchTokens,
         auditLog: res.auditLog || prev.auditLog
       }));
       if (res.batch?.id) {
@@ -153,6 +164,7 @@ export default function App() {
       setState((prev) => ({
         ...prev,
         batches: res.batches || prev.batches,
+        batchTokens: res.batchTokens || prev.batchTokens,
         auditLog: res.auditLog || prev.auditLog
       }));
       showToast(
@@ -230,6 +242,43 @@ export default function App() {
     return (
       <div className="app-shell">
         <div className="card">Loading ColdChain Command &amp; Teamwork Graph context...</div>
+      </div>
+    );
+  }
+
+  if (isConfiguringMacro) {
+    return (
+      <div className="app-shell compact">
+        <div className="card">
+          <div className="card-header">
+            <h3 className="card-title">Configure ColdChain Live Status Macro</h3>
+          </div>
+          <p style={{ color: '#5e6c84', marginTop: 0 }}>
+            Select which refrigerated lot this Confluence macro should track live on the page:
+          </p>
+          <div className="field">
+            <label>Pinned Cold-Chain Lot</label>
+            <select value={macroConfigBatchId} onChange={(e) => setMacroConfigBatchId(e.target.value)}>
+              {sortedBatches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.id} — {b.productName} ({b.risk?.riskLevel})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="action-row" style={{ justifyContent: 'flex-end' }}>
+            <button type="button" className="btn" onClick={() => view.close()}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => view.submit({ config: { batchId: macroConfigBatchId } })}
+            >
+              Save Macro
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
@@ -492,17 +541,20 @@ export default function App() {
                     {activeBatch.linkedIssues?.length > 0 && (
                       <div style={{ marginTop: 10, fontSize: 12 }}>
                         <strong>Linked Jira Dispatches:</strong>{' '}
-                        {activeBatch.linkedIssues.map((k) => (
-                          <button
-                            key={k}
-                            type="button"
-                            className="btn"
-                            style={{ padding: '2px 8px', marginRight: 6 }}
-                            onClick={() => router.open(`/browse/${k}`)}
-                          >
-                            {k}
-                          </button>
-                        ))}
+                        {activeBatch.linkedIssues.map((k) => {
+                          const matchedUrl = selectedContext?.recentIssues?.find((i) => i.key === k)?.webUrl;
+                          return (
+                            <button
+                              key={k}
+                              type="button"
+                              className="btn"
+                              style={{ padding: '2px 8px', marginRight: 6 }}
+                              onClick={() => router.open(matchedUrl || `/browse/${k}`)}
+                            >
+                              {k}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
 
@@ -560,7 +612,12 @@ export default function App() {
                     </div>
                   </div>
 
-                  <QrBadgeCard batch={activeBatch} webhookUrl={state?.webhookUrl} webhookToken={state?.webhookToken} />
+                  <QrBadgeCard
+                    batch={activeBatch}
+                    webhookUrl={state?.webhookUrl}
+                    batchToken={state?.batchTokens?.[activeBatch.id]}
+                    webhookToken={state?.webhookToken}
+                  />
                 </div>
               </div>
 

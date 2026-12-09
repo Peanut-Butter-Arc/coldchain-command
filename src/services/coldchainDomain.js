@@ -67,12 +67,49 @@ export function getCategorySpec(categoryCode, policyOverrides = null) {
 }
 
 /**
+ * Strips HTML/XHTML tags (including style/script blocks) and decodes common entities into clean plain text.
+ */
+export function stripHtmlAndDecode(html) {
+  const withoutBlocks = String(html || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<\/(?:p|div|tr|li|h[1-6]|td|th|ul|ol|table)>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ');
+
+  const namedEntities = {
+    '&nbsp;': ' ',
+    '&amp;': '&',
+    '&lt;': '<',
+    '&gt;': '>',
+    '&quot;': '"',
+    '&#39;': "'",
+    '&apos;': "'",
+    '&rsquo;': "'",
+    '&lsquo;': "'",
+    '&ldquo;': '"',
+    '&rdquo;': '"',
+    '&ndash;': '-',
+    '&mdash;': '-',
+    '&deg;': '°'
+  };
+
+  return withoutBlocks
+    .replace(/&(?:nbsp|amp|lt|gt|quot|apos|rsquo|lsquo|ldquo|rdquo|ndash|mdash|deg|#39);/gi, (m) => namedEntities[m.toLowerCase()] || ' ')
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
  * Parses live HACCP threshold tables and supplier SLA rules from Confluence pages (storage HTML / plain text).
  * Enables operators to adjust thermal limits directly in Confluence and see ColdChain recalculate immediately.
  */
 export function parseConfluenceHaccpOverrides(pages = []) {
   const categories = {};
   const priorityHubs = new Set();
+  const supplierSlaRates = {};
   let slaPenaltyRate = null;
   let sourceTitle = null;
   let slaSourceTitle = null;
@@ -93,7 +130,7 @@ export function parseConfluenceHaccpOverrides(pages = []) {
     const rowMatches = [...rawHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
     for (const rowMatch of rowMatches) {
       const cells = [...rowMatch[1].matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((c) =>
-        c[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+        stripHtmlAndDecode(c[1])
       );
       if (cells.length < 4) continue;
 
@@ -131,18 +168,32 @@ export function parseConfluenceHaccpOverrides(pages = []) {
       }
     }
 
-    // Parse optional SLA penalty percentage & priority hubs from SLA Confluence pages
-    const plain = rawHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
-    if (/sla|supplier|replacement|priority/i.test(`${title} ${plain}`)) {
-      const penaltyMatch = plain.match(/(\d{1,2})\s*%\s*(?:sla\s*)?(?:penalty|credit|claim)/i);
-      if (penaltyMatch) {
-        const pct = Number(penaltyMatch[1]);
-        if (pct >= 5 && pct <= 100) {
-          slaPenaltyRate = pct / 100;
-          slaSourceTitle = title;
+    // Parse optional SLA penalty percentages (per-supplier and global) & priority hubs from SLA Confluence pages
+    const plain = stripHtmlAndDecode(rawHtml);
+    if (/\b(?:sla|supplier|replacement|priority)\b/i.test(`${title} ${plain}`)) {
+      const blockMatches = [...rawHtml.matchAll(/<(?:li|p|tr)[^>]*>([\s\S]*?)<\/(?:li|p|tr)>/gi)];
+      const segments = blockMatches.length > 0 ? blockMatches.map((m) => stripHtmlAndDecode(m[1])) : [plain];
+
+      for (const seg of segments) {
+        const penaltyMatch = seg.match(/(\d{1,2})\s*%\s*(?:sla\s*)?(?:penalty|credit|claim)/i);
+        if (penaltyMatch) {
+          const pct = Number(penaltyMatch[1]);
+          if (pct >= 5 && pct <= 100) {
+            const rate = pct / 100;
+            const supplierPrefix = seg.split(':')[0]?.trim();
+            if (supplierPrefix && supplierPrefix.length >= 3 && supplierPrefix.length <= 60 && !/\d{1,2}\s*%/.test(supplierPrefix)) {
+              supplierSlaRates[supplierPrefix.toLowerCase()] = rate;
+            }
+            if (slaPenaltyRate === null) {
+              slaPenaltyRate = rate;
+            }
+            slaSourceTitle = slaSourceTitle || title;
+          }
         }
       }
-      const hubMatches = plain.match(/\b(?:Kitchen|Clinic|Hub|Branch|Dock|Monterrey|San-Pedro)-[A-Za-z0-9-]+\b/g) || [];
+
+      const hubMatches =
+        plain.match(/\b(?:Kitchen|Clinic|Hub|Branch|Dock|Warehouse|Store|Lab|Depot|Monterrey|San-Pedro)-[A-Za-z0-9-]+\b/g) || [];
       for (const h of hubMatches) {
         priorityHubs.add(h);
       }
@@ -155,6 +206,7 @@ export function parseConfluenceHaccpOverrides(pages = []) {
   return {
     categories,
     slaPenaltyRate,
+    supplierSlaRates,
     priorityHubs: [...priorityHubs],
     sourceTitle,
     slaSourceTitle,
@@ -243,6 +295,26 @@ function isOutOfBand(temp, spec) {
   return temp > spec.maxTempC || temp < spec.minTempC;
 }
 
+function resolveSlaPenaltyRate(batch, policyOverrides) {
+  const supplierName = String(batch?.supplier || '').trim().toLowerCase();
+  const bySupplier = policyOverrides?.supplierSlaRates || {};
+  if (supplierName) {
+    for (const [key, rate] of Object.entries(bySupplier)) {
+      if ((supplierName.includes(key) || key.includes(supplierName)) && Number.isFinite(rate) && rate >= 0.05 && rate <= 1) {
+        return rate;
+      }
+    }
+  }
+  if (
+    Number.isFinite(policyOverrides?.slaPenaltyRate) &&
+    policyOverrides.slaPenaltyRate >= 0.05 &&
+    policyOverrides.slaPenaltyRate <= 1
+  ) {
+    return policyOverrides.slaPenaltyRate;
+  }
+  return 0.25;
+}
+
 /**
  * Evaluates cumulative thermal excursion (exact consecutive interval duration & degree-minutes),
  * remaining shelf life, spoilage window margin, financial ROI, and recommended disposition.
@@ -250,16 +322,13 @@ function isOutOfBand(temp, spec) {
 export function evaluateBatchRisk(batch, policyOverrides = null) {
   const spec = getCategorySpec(batch?.category, policyOverrides);
   const cargoValueUsd = Number(batch?.valueUsd) || 0;
-  const penaltyRate =
-    Number.isFinite(policyOverrides?.slaPenaltyRate) &&
-    policyOverrides.slaPenaltyRate >= 0.05 &&
-    policyOverrides.slaPenaltyRate <= 1
-      ? policyOverrides.slaPenaltyRate
-      : 0.25;
+  const penaltyRate = resolveSlaPenaltyRate(batch, policyOverrides);
   const slaPenaltyUsd = Math.round(cargoValueUsd * penaltyRate);
 
   const readings = Array.isArray(batch?.telemetry)
-    ? [...batch.telemetry].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+    ? [...batch.telemetry]
+        .filter((r) => Number.isFinite(Number(r?.temperatureC)))
+        .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
     : [];
 
   if (readings.length === 0) {
@@ -299,39 +368,37 @@ export function evaluateBatchRisk(batch, policyOverrides = null) {
   let minObservedTempC = Infinity;
   let excursionMinutes = 0;
   let degreeMinutes = 0;
-  let outOfBandCount = 0;
 
   for (let i = 0; i < readings.length; i++) {
     const temp = Number(readings[i].temperatureC);
-    if (!Number.isFinite(temp)) continue;
 
     if (temp > peakTempC) peakTempC = temp;
     if (temp < minObservedTempC) minObservedTempC = temp;
 
     if (!isOutOfBand(temp, spec)) continue;
-    outOfBandCount += 1;
 
-    // Measure interval from previous sample when available; count a single isolated breach as a 15-min window.
+    const prevOut = i > 0 && isOutOfBand(Number(readings[i - 1].temperatureC), spec);
+    const nextOut = i < readings.length - 1 && isOutOfBand(Number(readings[i + 1].temperatureC), spec);
+
     let intervalMinutes = 0;
-    if (i > 0) {
-      const prevTemp = Number(readings[i - 1].temperatureC);
+    if (prevOut) {
       const prevMs = new Date(readings[i - 1].timestamp).getTime();
       const currMs = new Date(readings[i].timestamp).getTime();
-      const rawDelta = Math.round((currMs - prevMs) / 60000);
-      const delta = Number.isFinite(rawDelta) && rawDelta > 0 ? Math.min(60, Math.max(5, rawDelta)) : 15;
-      intervalMinutes = isOutOfBand(prevTemp, spec) ? delta : 0;
-    } else {
-      intervalMinutes = 15;
+      const diffMs = currMs - prevMs;
+      if (!Number.isFinite(diffMs) || diffMs < 0) {
+        intervalMinutes = 15;
+      } else {
+        const rawDelta = Math.round(diffMs / 60000);
+        intervalMinutes = rawDelta <= 0 ? 1 : Math.min(60, rawDelta);
+      }
+    } else if (!nextOut) {
+      // Isolated single-reading excursion episode carries a 10-minute alert footprint.
+      intervalMinutes = 10;
     }
 
     const deviation = temp > spec.maxTempC ? temp - spec.maxTempC : spec.minTempC - temp;
     excursionMinutes += intervalMinutes;
     degreeMinutes += deviation * intervalMinutes;
-  }
-
-  // Ensure a lone latest out-of-band reading still carries a minimum 10-minute alert footprint.
-  if (outOfBandCount === 1 && excursionMinutes < 10) {
-    excursionMinutes = 10;
   }
 
   const latest = readings[readings.length - 1];

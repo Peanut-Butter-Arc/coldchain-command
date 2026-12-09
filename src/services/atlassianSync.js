@@ -3,10 +3,12 @@ import {
   buildSmartLinkUrl,
   evaluateBatchRisk,
   normalizeBatchId,
-  parseConfluenceHaccpOverrides
+  parseConfluenceHaccpOverrides,
+  stripHtmlAndDecode
 } from './coldchainDomain.js';
 import {
   appendAudit,
+  clearPolicyOverrides,
   getMeta,
   getPolicyOverrides,
   linkJiraIssueToBatch,
@@ -69,15 +71,26 @@ export async function getAtlassianOverview({ useAppAuth = false } = {}) {
     });
     if (jqlRes.ok) {
       const jqlJson = await jqlRes.json();
-      result.recentIssues = (jqlJson.issues || []).map((iss) => ({
-        id: iss.id,
-        key: iss.key,
-        summary: iss.fields?.summary || '',
-        status: iss.fields?.status?.name || 'Open',
-        priority: iss.fields?.priority?.name || 'Medium',
-        labels: iss.fields?.labels || [],
-        projectKey: iss.fields?.project?.key || ''
-      }));
+      result.recentIssues = (jqlJson.issues || []).map((iss) => {
+        let webUrl = `/browse/${iss.key}`;
+        if (iss.self) {
+          try {
+            webUrl = `${new URL(iss.self).origin}/browse/${iss.key}`;
+          } catch {
+            // Keep relative path fallback
+          }
+        }
+        return {
+          id: iss.id,
+          key: iss.key,
+          summary: iss.fields?.summary || '',
+          status: iss.fields?.status?.name || 'Open',
+          priority: iss.fields?.priority?.name || 'Medium',
+          labels: iss.fields?.labels || [],
+          projectKey: iss.fields?.project?.key || '',
+          webUrl
+        };
+      });
     } else {
       const errText = await jqlRes.text().catch(() => '');
       result.errors.push(`Jira JQL HTTP ${jqlRes.status}: ${errText.slice(0, 140)}`);
@@ -105,6 +118,71 @@ export async function getAtlassianOverview({ useAppAuth = false } = {}) {
 }
 
 /**
+ * Fetches Confluence pages via v2 listing (with cursor pagination) and CQL search when needed.
+ */
+async function fetchCandidateConfluencePages(client) {
+  const byId = new Map();
+  let nextPath = '/wiki/api/v2/pages?limit=50&body-format=storage';
+  let pageFetches = 0;
+
+  while (nextPath && pageFetches < 2) {
+    pageFetches += 1;
+    const res = await client.requestConfluence(route`${nextPath}`);
+    if (!res.ok) break;
+    const json = await res.json();
+    const results = json.results || [];
+    for (const p of results) {
+      if (p?.id) byId.set(String(p.id), p);
+    }
+    const rawNext = json._links?.next;
+    nextPath = typeof rawNext === 'string' && rawNext.startsWith('/wiki/') ? rawNext : null;
+    if (results.length < 50) break;
+  }
+
+  // If the Confluence site has many pages, run targeted CQL search via search:confluence scope.
+  if (byId.size >= 50) {
+    try {
+      const cql = encodeURIComponent(
+        'type = page AND (title ~ "HACCP" OR title ~ "ColdChain" OR title ~ "Cold-Chain" OR title ~ "SLA" OR text ~ "HACCP")'
+      );
+      const cqlRes = await client.requestConfluence(
+        route`/wiki/rest/api/content/search?cql=${cql}&expand=body.storage&limit=25`
+      );
+      if (cqlRes.ok) {
+        const cqlJson = await cqlRes.json();
+        for (const c of cqlJson.results || []) {
+          if (c?.id && !byId.has(String(c.id))) {
+            byId.set(String(c.id), {
+              id: c.id,
+              title: c.title,
+              spaceId: c.space?.id || c.spaceId || null,
+              body: c.body
+            });
+          }
+        }
+      }
+    } catch {
+      // CQL search optional fallback
+    }
+  }
+
+  return [...byId.values()];
+}
+
+function isColdChainProtocolPage(title, plain) {
+  if (/^ColdChain QA Report:/i.test(title)) {
+    return false;
+  }
+  const haystack = `${title} ${plain}`;
+  if (/\b(haccp|coldchain|cold[- ]?chain|gdp|biologics|cold[- ]?pharma|chilled protein|fresh dairy|fresh produce)\b/i.test(haystack)) {
+    return true;
+  }
+  const hasPolicyTerm = /\b(sla|supplier|thermal|spoilage|excursion)\b/i.test(haystack);
+  const hasOpsTerm = /\b(temperature|excursion|quarantine|cold|haccp|replacement|reefer)\b/i.test(haystack);
+  return hasPolicyTerm && hasOpsTerm;
+}
+
+/**
  * Retrieves Confluence pages matching HACCP / Cold Chain / SLA protocols
  * and syncs live threshold overrides into Forge KVS so Confluence edits drive risk math.
  */
@@ -113,50 +191,37 @@ export async function searchConfluenceProtocols(keyword = '', { useAppAuth = fal
   const protocols = [];
   const rawPagesForPolicy = [];
   try {
-    const res = await client.requestConfluence(route`/wiki/api/v2/pages?limit=25&body-format=storage`);
-    if (!res.ok) return protocols;
-
-    const json = await res.json();
-    const pages = json.results || [];
-    const term = String(keyword || '').toLowerCase();
+    const pages = await fetchCandidateConfluencePages(client);
+    const term = String(keyword || '').trim().toLowerCase();
 
     for (const p of pages) {
       const title = p.title || '';
       const storageHtml = p.body?.storage?.value || '';
-      const plain = stripHtml(storageHtml);
+      const plain = stripHtmlAndDecode(storageHtml);
       const haystack = `${title} ${plain}`.toLowerCase();
 
-      const isColdChainDoc =
-        haystack.includes('haccp') ||
-        haystack.includes('coldchain') ||
-        haystack.includes('cold chain') ||
-        haystack.includes('cold-chain') ||
-        haystack.includes('sla') ||
-        haystack.includes('dairy') ||
-        haystack.includes('protein') ||
-        haystack.includes('produce') ||
-        haystack.includes('pharma') ||
-        haystack.includes('biologics') ||
-        haystack.includes('gdp') ||
-        haystack.includes('thermal') ||
-        haystack.includes('spoilage') ||
-        (term && haystack.includes(term));
-
-      if (isColdChainDoc) {
+      if (isColdChainProtocolPage(title, plain)) {
         rawPagesForPolicy.push({ id: p.id, title, storageHtml });
+        const matchedKeyword = Boolean(term && haystack.includes(term));
         protocols.push({
           id: p.id,
           title,
           spaceId: p.spaceId,
           excerpt: plain.slice(0, 260),
-          matchedKeyword: true
+          matchedKeyword
         });
       }
+    }
+
+    if (term) {
+      protocols.sort((a, b) => Number(b.matchedKeyword) - Number(a.matchedKeyword));
     }
 
     if (rawPagesForPolicy.length > 0) {
       const parsed = parseConfluenceHaccpOverrides(rawPagesForPolicy);
       await savePolicyOverrides(parsed);
+    } else if (!term) {
+      await clearPolicyOverrides();
     }
   } catch {
     // Confluence may not be installed on some single-product test sites.
@@ -170,7 +235,17 @@ export async function searchConfluenceProtocols(keyword = '', { useAppAuth = fal
 async function ensureConfluencePage(spaceId, title, htmlBody, { useAppAuth = false } = {}) {
   const client = useAppAuth ? api.asApp() : api.asUser();
   try {
-    const listRes = await client.requestConfluence(route`/wiki/api/v2/spaces/${spaceId}/pages?limit=25`);
+    const encodedTitle = encodeURIComponent(title);
+    const byTitleRes = await client.requestConfluence(
+      route`/wiki/api/v2/spaces/${spaceId}/pages?title=${encodedTitle}&limit=10`
+    );
+    if (byTitleRes.ok) {
+      const existing = await byTitleRes.json();
+      const found = (existing.results || []).find((p) => p.title === title);
+      if (found) return { id: found.id, title: found.title, created: false };
+    }
+
+    const listRes = await client.requestConfluence(route`/wiki/api/v2/spaces/${spaceId}/pages?limit=50`);
     if (listRes.ok) {
       const existing = await listRes.json();
       const found = (existing.results || []).find((p) => p.title === title);
@@ -612,11 +687,4 @@ function escapeXml(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-function stripHtml(html) {
-  return String(html || '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
 }

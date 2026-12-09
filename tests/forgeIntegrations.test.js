@@ -79,9 +79,19 @@ function createMockClient(authMode) {
               results: [
                 {
                   id: 'pg-unrelated',
-                  title: 'Company Holiday Calendar',
+                  title: 'Welcome to your company hub!',
                   spaceId: 'sp-1',
-                  body: { storage: { value: '<p>2026 office holidays</p>' } }
+                  body: {
+                    storage: {
+                      value: '<style>.links-menu{color:var(--ds-accent)}</style><p>Produce great work in your space!</p>'
+                    }
+                  }
+                },
+                {
+                  id: 'pg-qa-report',
+                  title: 'ColdChain QA Report: LOT-MX-402 (2026-12-09 12:24 UTC)',
+                  spaceId: 'sp-1',
+                  body: { storage: { value: '<p>HACCP audit report</p>' } }
                 },
                 {
                   id: 'pg-haccp',
@@ -134,7 +144,7 @@ await mock.module('@forge/api', {
   }
 });
 
-const { getOrCreateWebhookToken, getBatch } = await import('../src/services/storageService.js');
+const { getBatchQrToken, getOrCreateWebhookToken, getBatch } = await import('../src/services/storageService.js');
 const { getAtlassianOverview, executeJiraContingency } = await import('../src/services/atlassianSync.js');
 const { handleQrIntakeWebhook, handleJiraIssueCreated } = await import('../src/triggers.js');
 const { resolveColdChainSmartLink } = await import('../src/smartLinks.js');
@@ -157,7 +167,7 @@ test('getAtlassianOverview uses bounded JQL and filters unrelated Confluence pag
   assert.equal(riskRes.riskLevel, 'CRITICAL');
 });
 
-test('handleQrIntakeWebhook enforces per-site token and rejects unauthorized requests', async () => {
+test('handleQrIntakeWebhook enforces per-site and batch-scoped tokens', async () => {
   store.clear();
   apiRequests.length = 0;
 
@@ -172,6 +182,18 @@ test('handleQrIntakeWebhook enforces per-site token and rejects unauthorized req
     body: JSON.stringify({ batchId: 'LOT-PUE-115', temperatureC: 3.1, checkpoint: 'Gate-2' })
   });
   assert.deepEqual(okRes, { outputKey: 'ok' });
+
+  // Batch-scoped QR token succeeds only for its assigned batch
+  const pueToken = await getBatchQrToken('LOT-PUE-115');
+  const scopedOk = await handleQrIntakeWebhook({
+    queryParameters: { token: [pueToken], lot: ['LOT-PUE-115'], temp: ['3.3'] }
+  });
+  assert.deepEqual(scopedOk, { outputKey: 'ok' });
+
+  const crossLotRejected = await handleQrIntakeWebhook({
+    queryParameters: { token: [pueToken], lot: ['LOT-MX-402'], temp: ['8.9'] }
+  });
+  assert.deepEqual(crossLotRejected, { outputKey: 'unauthorized' });
 });
 
 test('executeJiraContingency updates existing linked issue with inlineCard and prevents trigger self-loop', async () => {

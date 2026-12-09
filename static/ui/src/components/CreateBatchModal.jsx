@@ -9,6 +9,8 @@ export default function CreateBatchModal({ open, onClose, onCreate }) {
   const [supplier, setSupplier] = useState('ColdLink Express');
   const [route, setRoute] = useState('Puebla Cold Hub -> CDMX Central Kitchen');
   const [destinationHubs, setDestinationHubs] = useState('Kitchen-Roma-01, Kitchen-SantaFe-02');
+  const [vehicleId, setVehicleId] = useState('REEFER-TRUCK-18');
+  const [valueUsd, setValueUsd] = useState('6500');
   const [initialTempC, setInitialTempC] = useState('2.6');
   const [checkpoint, setCheckpoint] = useState('Origin Loading Bay');
   const [submitting, setSubmitting] = useState(false);
@@ -32,6 +34,8 @@ export default function CreateBatchModal({ open, onClose, onCreate }) {
         supplier,
         route,
         destinationHubs,
+        vehicleId,
+        valueUsd: Number(valueUsd),
         initialTempC: Number(initialTempC),
         checkpoint
       });
@@ -81,19 +85,38 @@ export default function CreateBatchModal({ open, onClose, onCreate }) {
             <label>Affected Destination Hubs (comma-separated)</label>
             <input value={destinationHubs} onChange={(e) => setDestinationHubs(e.target.value)} />
           </div>
-          <div className="field">
-            <label>Initial Temperature (°C)</label>
-            <input
-              type="number"
-              step="0.1"
-              value={initialTempC}
-              onChange={(e) => setInitialTempC(e.target.value)}
-              required
-            />
+          <div className="field-row-2">
+            <div className="field">
+              <label>Vehicle / Reefer Unit</label>
+              <input value={vehicleId} onChange={(e) => setVehicleId(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Cargo Value (USD)</label>
+              <input
+                type="number"
+                min="100"
+                step="50"
+                value={valueUsd}
+                onChange={(e) => setValueUsd(e.target.value)}
+                required
+              />
+            </div>
           </div>
-          <div className="field">
-            <label>Origin Checkpoint</label>
-            <input value={checkpoint} onChange={(e) => setCheckpoint(e.target.value)} />
+          <div className="field-row-2">
+            <div className="field">
+              <label>Initial Temperature (°C)</label>
+              <input
+                type="number"
+                step="0.1"
+                value={initialTempC}
+                onChange={(e) => setInitialTempC(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label>Origin Checkpoint</label>
+              <input value={checkpoint} onChange={(e) => setCheckpoint(e.target.value)} />
+            </div>
           </div>
           <div className="action-row" style={{ justifyContent: 'flex-end' }}>
             <button type="submit" className="btn btn-primary" disabled={submitting}>

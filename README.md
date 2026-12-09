@@ -12,15 +12,15 @@ ColdChain Command turns every physical QR label on a refrigerated pallet, kitche
 1. **Jira Command Center (`jira:globalPage`) & Issue Context (`jira:issuePanel`)**
    - Live risk-sorted cold-chain shipment queue (`CRITICAL`, `WARNING`, `NOMINAL`).
    - Real-time HACCP cumulative thermal abuse engine (exact excursion minutes, degree-minutes, remaining shelf life, spoilage countdown margin, and financial ROI / SLA penalty exposure in USD) **dynamically synced with live Confluence HACCP/SLA protocol tables**.
-   - Interactive SVG telemetry band chart, batch registration modal (`+ New Cold Lot`), and 1-click Jira contingency dispatch (`Approve Release`, `Expedite Dock Transfer`, `Quarantine & Replace` — creating or updating linked Jira issues with native `inlineCard` Smart Links) plus Confluence QA Compliance Report publishing.
-2. **Offline QR Traceability + Token-Authenticated Mobile/IoT WebTrigger (`webtrigger`, static RoA-compliant)**
+   - Interactive SVG telemetry band chart, batch registration modal (`+ New Cold Lot` with Cargo Value & Reefer ID), and 1-click Jira contingency dispatch (`Approve Release`, `Expedite Dock Transfer`, `Quarantine & Replace` — creating or updating linked Jira issues with native `inlineCard` Smart Links) plus Confluence QA Compliance Report publishing.
+2. **Offline QR Traceability + Batch-Scoped Mobile/IoT WebTrigger (`webtrigger`, static RoA-compliant)**
    - Downloadable `.png` QR labels per lot (`coldchain://lot/<ID>` or live HTTPS Forge WebTrigger intake URL with safe status-ping, nominal, or breach simulation modes).
    - Built-in client-side QR scanner (`jsQR`) supporting image upload, camera scan, and quick presets.
-   - Static Forge `webtrigger` endpoint (`coldchain-qr-intake`) protected by a per-site KVS secret token (`x-coldchain-token` / `?token=...`) that ingests live QR/IoT thermal scans and updates/dispatches Jira incidents on critical breaches while maintaining *Runs on Atlassian* eligibility.
+   - Static Forge `webtrigger` endpoint (`coldchain-qr-intake`) protected by a per-site KVS secret (`x-coldchain-token`) and HMAC-derived **batch-scoped QR tokens** (`ccb_...`) that ingest live QR/IoT thermal scans and update/dispatch Jira incidents on critical breaches while maintaining *Runs on Atlassian* eligibility.
 3. **Batch-Correlated Teamwork Graph, Smart Links (`graph:smartLink`), & Cross-Product Context**
-   - Interactive **SVG Teamwork Graph** correlating live node connections across Confluence HACCP/SLA docs, Teamwork Graph Curated Queries (`atlassianUserGoalsAndProjects`, `atlassianUserAssignedJiraWorkItems`, `atlassianUserReportedJiraWorkItems`, `jiraSpaceWorkItems`) ranked by direct lot/hub/supplier signals, affected hubs, Jira dispatches, and Rovo/MCP tools.
+   - Interactive **SVG Teamwork Graph** correlating live node connections across Confluence HACCP/SLA docs (via paginated v2 + CQL search with `<style>`/entity sanitization), Teamwork Graph Curated Queries (`atlassianUserGoalsAndProjects`, `atlassianUserAssignedJiraWorkItems`, `atlassianUserReportedJiraWorkItems`, `jiraSpaceWorkItems`) ranked by direct lot/hub/supplier signals, affected hubs, Jira dispatches, and Rovo/MCP tools.
    - **Teamwork Graph Smart Links (`graph:smartLink`)**: pasting `https://coldchain-command.app/lot/LOT-MX-402` inside Jira or Confluence (or via `inlineCard` in dispatched tickets) resolves a live batch Smart Card preview.
-   - **Confluence Macro (`coldchain-live-macro`)** and **Automatic Jira Event Trigger (`avi:jira:created:issue`)** with self-loop protection.
+   - **Configurable Confluence Macro (`coldchain-live-macro`)** with per-page lot pinning (`config: resource`) and **Automatic Jira Event Trigger (`avi:jira:created:issue`)** with self-loop protection.
 4. **Rovo Agent (`rovo:agent`), Reusable Skill (`rovo:skill`), & Atlassian MCP (`rovo:mcp`)**
    - **`ColdChain Commander`** Rovo agent + **`coldchain-triage`** skill (`SKILL.md`).
    - **`ColdChain Ops MCP`** server exposing 5 permission-scoped tools (`inspect-batch-context`, `evaluate-thermal-risk`, `log-qr-telemetry`, `execute-contingency`, `publish-haccp-report`).

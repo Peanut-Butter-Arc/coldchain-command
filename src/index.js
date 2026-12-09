@@ -10,6 +10,7 @@ import {
   findBatchByIssueKey,
   getAuditLog,
   getBatch,
+  getBatchQrToken,
   getMeta,
   getOrCreateWebhookToken,
   getPolicyOverrides,
@@ -68,8 +69,16 @@ async function resolveWebhookUrl() {
   }
 }
 
+async function buildBatchTokenMap(batches) {
+  const entries = await Promise.all(
+    (batches || []).map(async (b) => [b.id, await getBatchQrToken(b.id)])
+  );
+  return Object.fromEntries(entries);
+}
+
 resolver.define('getDashboardState', async ({ context }) => {
   const issueKey = context?.extension?.issue?.key || null;
+  const configuredBatchId = context?.extension?.config?.batchId || null;
   const cloudId = context?.cloudId || null;
 
   // Sync overview/Confluence policies first so batches immediately reflect live Confluence edits.
@@ -86,17 +95,25 @@ resolver.define('getDashboardState', async ({ context }) => {
   ]);
 
   let matchedBatch = issueKey ? await findBatchByIssueKey(issueKey) : null;
+  if (!matchedBatch && configuredBatchId) {
+    matchedBatch = batches.find((b) => b.id === normalizeBatchId(configuredBatchId)) || null;
+  }
   if (!matchedBatch && batches.length > 0) {
     matchedBatch = batches[0];
   }
 
-  const connectedContext = await buildContextSnapshot({ cloudId, batch: matchedBatch, overview });
+  const [connectedContext, batchTokens] = await Promise.all([
+    buildContextSnapshot({ cloudId, batch: matchedBatch, overview }),
+    buildBatchTokenMap(batches)
+  ]);
 
   return {
     moduleKey: context?.moduleKey || 'coldchain-command-hub',
     issueKey,
+    configuredBatchId,
     webhookUrl,
     webhookToken,
+    batchTokens,
     batches,
     matchedBatchId: matchedBatch?.id || null,
     auditLog,
@@ -136,6 +153,8 @@ resolver.define('createBatch', async ({ payload }) => {
   }
 
   const initialTemp = Number(payload?.initialTempC ?? 2.8);
+  const parsedValueUsd = Number(payload?.valueUsd);
+  const valueUsd = Number.isFinite(parsedValueUsd) && parsedValueUsd > 0 ? Math.round(parsedValueUsd) : 5000;
   const hubs = String(payload?.destinationHubs || 'Central-Kitchen-01')
     .split(',')
     .map((s) => s.trim())
@@ -144,6 +163,7 @@ resolver.define('createBatch', async ({ payload }) => {
   const created = await upsertBatch({
     id,
     qrUri: `coldchain://lot/${id}`,
+    smartLinkUrl: `https://coldchain-command.app/lot/${id}`,
     productName: payload?.productName?.trim() || `Refrigerated Shipment (${id})`,
     category: payload?.category || 'DAIRY_FRESH',
     supplier: payload?.supplier?.trim() || 'ColdLink Partner',
@@ -151,7 +171,7 @@ resolver.define('createBatch', async ({ payload }) => {
     destinationHubs: hubs.length ? hubs : ['Central-Kitchen-01'],
     vehicleId: payload?.vehicleId?.trim() || 'REEFER-UNIT-99',
     etaMinutes: Number(payload?.etaMinutes || 30),
-    valueUsd: Number(payload?.valueUsd || 5000),
+    valueUsd,
     disposition: 'MONITORING',
     linkedIssues: [],
     telemetry: [
@@ -171,10 +191,12 @@ resolver.define('createBatch', async ({ payload }) => {
     message: `Registered ${created.productName} (${created.risk.protocolTag}) at ${initialTemp.toFixed(1)}C.`
   });
 
+  const batches = await listBatches();
   return {
     ok: true,
     batch: created,
-    batches: await listBatches(),
+    batches,
+    batchTokens: await buildBatchTokenMap(batches),
     auditLog: await getAuditLog()
   };
 });
@@ -216,11 +238,13 @@ resolver.define('scanQrTelemetry', async ({ payload }) => {
     actor: payload?.actor || 'Dock Operator (QR)'
   });
 
+  const batches = await listBatches();
   return {
     ok: true,
     mode: 'telemetry_logged',
     batch: updated,
-    batches: await listBatches(),
+    batches,
+    batchTokens: await buildBatchTokenMap(batches),
     auditLog: await getAuditLog()
   };
 });
@@ -260,10 +284,12 @@ resolver.define('publishReport', async ({ payload }) => {
 
 resolver.define('seedDemoScenario', async () => {
   const report = await seedAtlassianDemoScenario();
+  const batches = await listBatches();
   return {
     ok: true,
     report,
-    batches: await listBatches(),
+    batches,
+    batchTokens: await buildBatchTokenMap(batches),
     auditLog: await getAuditLog(),
     meta: await getMeta()
   };
@@ -274,6 +300,7 @@ resolver.define('resetDemoData', async () => {
   return {
     ok: true,
     batches,
+    batchTokens: await buildBatchTokenMap(batches),
     auditLog: await getAuditLog()
   };
 });

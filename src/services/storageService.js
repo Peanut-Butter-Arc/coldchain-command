@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { kvs } from '@forge/kvs';
 import { buildSeedBatches, evaluateBatchRisk, normalizeBatchId } from './coldchainDomain.js';
 
@@ -52,10 +52,17 @@ export async function getPolicyOverrides() {
   return (await kvs.get(POLICY_KEY)) || null;
 }
 
+export async function clearPolicyOverrides() {
+  await kvs.delete(POLICY_KEY).catch(() => {});
+}
+
 export async function savePolicyOverrides(overrides) {
   if (!overrides) return null;
   const hasCategories = overrides.categories && Object.keys(overrides.categories).length > 0;
-  const hasSla = Number.isFinite(overrides.slaPenaltyRate) || (overrides.priorityHubs || []).length > 0;
+  const hasSla =
+    Number.isFinite(overrides.slaPenaltyRate) ||
+    Object.keys(overrides.supplierSlaRates || {}).length > 0 ||
+    (overrides.priorityHubs || []).length > 0;
   if (!hasCategories && !hasSla) {
     return getPolicyOverrides();
   }
@@ -73,13 +80,38 @@ export async function getOrCreateWebhookToken() {
   return token;
 }
 
-export async function verifyWebhookToken(candidate) {
-  if (!candidate || typeof candidate !== 'string') return false;
-  const expected = await getOrCreateWebhookToken();
-  const a = Buffer.from(candidate.trim(), 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return false;
+/**
+ * Derives a batch-scoped QR webhook token from the site secret so printed QR labels
+ * cannot be used to mutate other shipments.
+ */
+export async function getBatchQrToken(batchId) {
+  const normalized = normalizeBatchId(batchId);
+  if (!normalized) return null;
+  const siteSecret = await getOrCreateWebhookToken();
+  const digest = createHmac('sha256', siteSecret).update(normalized).digest('hex').slice(0, 20);
+  return `ccb_${digest}`;
+}
+
+function safeEqual(aStr, bStr) {
+  const a = Buffer.from(String(aStr || '').trim(), 'utf8');
+  const b = Buffer.from(String(bStr || '').trim(), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
   return timingSafeEqual(a, b);
+}
+
+export async function verifyWebhookToken(candidate, batchId = null) {
+  if (!candidate || typeof candidate !== 'string') return false;
+  const expectedMaster = await getOrCreateWebhookToken();
+  if (safeEqual(candidate, expectedMaster)) {
+    return true;
+  }
+  if (batchId) {
+    const expectedBatchToken = await getBatchQrToken(batchId);
+    if (expectedBatchToken && safeEqual(candidate, expectedBatchToken)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function listBatches() {
@@ -184,7 +216,10 @@ export async function resetAndReseedBatches() {
   const seeds = buildSeedBatches();
   const seedIdSet = new Set(seeds.map((s) => s.id));
   const staleIds = existingIds.filter((id) => !seedIdSet.has(id));
-  await Promise.all(staleIds.map((id) => kvs.delete(batchKey(id)).catch(() => {})));
+  await Promise.all([
+    ...staleIds.map((id) => kvs.delete(batchKey(id)).catch(() => {})),
+    clearPolicyOverrides()
+  ]);
 
   const ids = [];
   for (const batch of seeds) {

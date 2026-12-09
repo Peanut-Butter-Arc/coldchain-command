@@ -5,7 +5,8 @@ import {
   buildSmartLinkUrl,
   evaluateBatchRisk,
   parseConfluenceHaccpOverrides,
-  parseQrPayload
+  parseQrPayload,
+  stripHtmlAndDecode
 } from '../src/services/coldchainDomain.js';
 import { correlateItemsWithBatch, extractBatchSignals } from '../src/services/teamworkGraph.js';
 
@@ -152,4 +153,70 @@ test('correlateItemsWithBatch ranks Teamwork Graph items linked to active lot fi
   assert.ok(['OPS-9', 'CLSD-6'].includes(correlated[0].key));
   assert.equal(correlated[2].key, 'OPS-1');
   assert.equal(correlated[2].relevance, 'workspace');
+});
+
+test('stripHtmlAndDecode removes style blocks and decodes HTML entities cleanly', () => {
+  const dirty =
+    '<style>.links-menu { color: var(--ds-background-accent-blue-subtle, #579dff); }</style>' +
+    '<p>You&rsquo;re viewing &ldquo;HACCP-01&rdquo; &mdash; 4.0&deg;C &amp; SLA</p>';
+  assert.equal(stripHtmlAndDecode(dirty), 'You\'re viewing "HACCP-01" - 4.0°C & SLA');
+});
+
+test('evaluateBatchRisk handles non-consecutive spikes and sub-30s rapid consecutive scans accurately', () => {
+  const base = Date.parse('2026-12-06T00:00:00Z');
+  const iso = (sec) => new Date(base + sec * 1000).toISOString();
+
+  // Two isolated spikes separated by an in-band reading must NOT collapse to 0 min
+  const intermittent = evaluateBatchRisk({
+    id: 'LOT-INT-1',
+    category: 'DAIRY_FRESH',
+    valueUsd: 5000,
+    telemetry: [
+      { timestamp: iso(0), temperatureC: 2.5 },
+      { timestamp: iso(900), temperatureC: 6.5 },
+      { timestamp: iso(1800), temperatureC: 3.0 },
+      { timestamp: iso(2700), temperatureC: 6.5 }
+    ]
+  });
+  assert.equal(intermittent.excursionMinutes, 20);
+  assert.equal(intermittent.degreeMinutes, 50);
+  assert.equal(intermittent.riskLevel, 'WARNING');
+
+  // Two out-of-band scans 10 seconds apart should contribute 1 min, not 15 min fallback
+  const rapid = evaluateBatchRisk({
+    id: 'LOT-RAPID-1',
+    category: 'DAIRY_FRESH',
+    valueUsd: 5000,
+    telemetry: [
+      { timestamp: iso(0), temperatureC: 5.0 },
+      { timestamp: iso(10), temperatureC: 5.2 }
+    ]
+  });
+  assert.equal(rapid.excursionMinutes, 1);
+});
+
+test('parseConfluenceHaccpOverrides extracts supplier-specific SLA penalty rates', () => {
+  const overrides = parseConfluenceHaccpOverrides([
+    {
+      title: 'Supplier Cold-Chain SLA Matrix',
+      storageHtml: `
+        <ul>
+          <li><strong>Lacteos Bajio Express:</strong> 25% SLA penalty recovery when excursion exceeds 45 min.</li>
+          <li><strong>BioShield Cold Logistics:</strong> 45% SLA penalty recovery on biologics excursions.</li>
+        </ul>
+      `
+    }
+  ]);
+
+  const dairyRisk = evaluateBatchRisk(
+    { id: 'L1', category: 'DAIRY_FRESH', supplier: 'Lacteos Bajio Express', valueUsd: 4000, telemetry: [] },
+    overrides
+  );
+  const pharmaRisk = evaluateBatchRisk(
+    { id: 'L2', category: 'COLD_PHARMA', supplier: 'BioShield Cold Logistics', valueUsd: 4000, telemetry: [] },
+    overrides
+  );
+
+  assert.equal(dairyRisk.roi.slaPenaltyUsd, 1000);
+  assert.equal(pharmaRisk.roi.slaPenaltyUsd, 1800);
 });

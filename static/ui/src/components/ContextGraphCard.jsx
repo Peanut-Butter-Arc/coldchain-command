@@ -242,7 +242,7 @@ export default function ContextGraphCard({ batch, connectedContext }) {
                   type="button"
                   className="btn"
                   style={{ padding: '4px 8px', fontSize: 11.5 }}
-                  onClick={() => router.open(`/browse/${iss.key}`)}
+                  onClick={() => router.open(iss.webUrl || `/browse/${iss.key}`)}
                 >
                   <span className="code-chip">{iss.key}</span> {iss.summary?.slice(0, 42)} ({iss.status})
                 </button>

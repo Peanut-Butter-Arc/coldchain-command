@@ -21,6 +21,11 @@ modules:
       title: ColdChain Live Status
       description: Embeds live cold-chain batch risk, thermal telemetry, and HACCP context directly inside Confluence pages.
       layout: block
+      config:
+        resource: main
+        title: Configure ColdChain Lot
+        viewportSize: medium
+        openOnInsert: true
   webtrigger:
     - key: coldchain-qr-intake
       function: qrIntakeFn
@@ -252,4 +257,12 @@ app:
     name: nodejs24.x
     memoryMB: 256
     architecture: arm64
+  rovo:
+    tag: coldchn
+    description: Cold-chain QR traceability, live Confluence HACCP risk scoring, and contingency dispatch.
+    keywords:
+      - coldchain
+      - haccp
+      - logistics
+      - qr
   id: ari:cloud:ecosystem::app/105603d9-fed2-407d-846c-9e24aeeb1828

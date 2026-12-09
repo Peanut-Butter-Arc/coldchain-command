@@ -33,11 +33,6 @@ export async function handleQrIntakeWebhook(request) {
       headers['X-ColdChain-Token']?.[0] ||
       '';
 
-    const authorized = await verifyWebhookToken(token);
-    if (!authorized) {
-      return { outputKey: 'unauthorized' };
-    }
-
     const rawLot =
       bodyObj.batchId ||
       bodyObj.lot ||
@@ -46,6 +41,11 @@ export async function handleQrIntakeWebhook(request) {
       '';
     const parsed = parseQrPayload(rawLot);
     const batchId = parsed.batchId;
+
+    const authorized = await verifyWebhookToken(token, batchId);
+    if (!authorized) {
+      return { outputKey: 'unauthorized' };
+    }
 
     if (!batchId) {
       return { outputKey: 'bad-request' };

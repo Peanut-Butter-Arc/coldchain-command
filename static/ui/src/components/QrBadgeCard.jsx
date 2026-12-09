@@ -1,13 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 
-export default function QrBadgeCard({ batch, webhookUrl, webhookToken }) {
+export default function QrBadgeCard({ batch, webhookUrl, batchToken, webhookToken }) {
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [mode, setMode] = useState('app');
   const [webhookPreset, setWebhookPreset] = useState('lookup');
   const [copiedType, setCopiedType] = useState('');
 
-  const tokenParam = webhookToken ? `token=${encodeURIComponent(webhookToken)}&` : '';
+  const scopedToken = batchToken || webhookToken || '';
+  const tokenParam = scopedToken ? `token=${encodeURIComponent(scopedToken)}&` : '';
   const tempParam =
     webhookPreset === 'critical'
       ? '&temp=8.6'
@@ -58,7 +59,7 @@ export default function QrBadgeCard({ batch, webhookUrl, webhookToken }) {
   };
 
   const curlCmd = webhookUrl
-    ? `curl -X POST "${webhookUrl}" -H "Content-Type: application/json" -H "x-coldchain-token: ${webhookToken || ''}" -d "{\\"batchId\\":\\"${batch.id}\\",\\"temperatureC\\":8.6,\\"checkpoint\\":\\"IoT-Dock-Sensor\\"}"`
+    ? `curl -X POST "${webhookUrl}" -H "Content-Type: application/json" -H "x-coldchain-token: ${scopedToken}" -d "{\\"batchId\\":\\"${batch.id}\\",\\"temperatureC\\":8.6,\\"checkpoint\\":\\"IoT-Dock-Sensor\\"}"`
     : '';
 
   return (
@@ -120,7 +121,7 @@ export default function QrBadgeCard({ batch, webhookUrl, webhookToken }) {
         }}
         title={payloadValue}
       >
-        {mode === 'webhook' ? 'Live HTTPS Intake QR' : batch.qrUri}
+        {mode === 'webhook' ? 'Batch-Scoped HTTPS Intake QR' : batch.qrUri}
       </div>
 
       <div style={{ fontSize: 11, color: '#5e6c84', marginBottom: 8 }}>
