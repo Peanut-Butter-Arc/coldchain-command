@@ -1,5 +1,6 @@
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { route as realForgeRoute } from '../node_modules/@forge/api/out/safeUrl.js';
 
 const store = new Map();
 const apiRequests = [];
@@ -23,7 +24,7 @@ await mock.module('@forge/kvs', {
 function createMockClient(authMode) {
   return {
     async requestJira(pathObj, init = {}) {
-      const path = String(pathObj);
+      const path = String(pathObj?.value ?? pathObj);
       const body = init.body ? JSON.parse(init.body) : null;
       apiRequests.push({ product: 'jira', authMode, path, method: init.method || 'GET', body });
 
@@ -65,7 +66,7 @@ function createMockClient(authMode) {
       return { ok: false, status: 404, async text() { return 'Not found'; } };
     },
     async requestConfluence(pathObj) {
-      const path = String(pathObj);
+      const path = String(pathObj?.value ?? pathObj);
       apiRequests.push({ product: 'confluence', authMode, path });
       if (path.includes('/wiki/api/v2/spaces')) {
         return { ok: true, status: 200, async json() { return { results: [{ id: 'sp-1', key: 'OPS', name: 'Operations' }] }; } };
@@ -135,7 +136,7 @@ await mock.module('@forge/api', {
       asUser: () => createMockClient('asUser'),
       asApp: () => createMockClient('asApp')
     },
-    route: (strings, ...values) => strings.reduce((acc, s, i) => acc + s + (values[i] ?? ''), ''),
+    route: realForgeRoute,
     webTrigger: {
       async getUrl() {
         return 'https://example.atlassian-dev.net/x1/mock-trigger';

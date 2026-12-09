@@ -122,12 +122,15 @@ export async function getAtlassianOverview({ useAppAuth = false } = {}) {
  */
 async function fetchCandidateConfluencePages(client) {
   const byId = new Map();
-  let nextPath = '/wiki/api/v2/pages?limit=50&body-format=storage';
+  let cursor = null;
   let pageFetches = 0;
 
-  while (nextPath && pageFetches < 2) {
+  while (pageFetches < 2) {
     pageFetches += 1;
-    const res = await client.requestConfluence(route`${nextPath}`);
+    const reqRoute = cursor
+      ? route`/wiki/api/v2/pages?limit=50&body-format=storage&cursor=${cursor}`
+      : route`/wiki/api/v2/pages?limit=50&body-format=storage`;
+    const res = await client.requestConfluence(reqRoute);
     if (!res.ok) break;
     const json = await res.json();
     const results = json.results || [];
@@ -135,16 +138,23 @@ async function fetchCandidateConfluencePages(client) {
       if (p?.id) byId.set(String(p.id), p);
     }
     const rawNext = json._links?.next;
-    nextPath = typeof rawNext === 'string' && rawNext.startsWith('/wiki/') ? rawNext : null;
-    if (results.length < 50) break;
+    let nextCursor = null;
+    if (typeof rawNext === 'string' && rawNext.length > 0) {
+      try {
+        nextCursor = new URL(rawNext, 'https://dummy.local').searchParams.get('cursor');
+      } catch {
+        nextCursor = null;
+      }
+    }
+    if (!nextCursor || results.length < 50) break;
+    cursor = nextCursor;
   }
 
   // If the Confluence site has many pages, run targeted CQL search via search:confluence scope.
   if (byId.size >= 50) {
     try {
-      const cql = encodeURIComponent(
-        'type = page AND (title ~ "HACCP" OR title ~ "ColdChain" OR title ~ "Cold-Chain" OR title ~ "SLA" OR text ~ "HACCP")'
-      );
+      const cql =
+        'type = page AND (title ~ "HACCP" OR title ~ "ColdChain" OR title ~ "Cold-Chain" OR title ~ "SLA" OR text ~ "HACCP")';
       const cqlRes = await client.requestConfluence(
         route`/wiki/rest/api/content/search?cql=${cql}&expand=body.storage&limit=25`
       );
@@ -235,9 +245,8 @@ export async function searchConfluenceProtocols(keyword = '', { useAppAuth = fal
 async function ensureConfluencePage(spaceId, title, htmlBody, { useAppAuth = false } = {}) {
   const client = useAppAuth ? api.asApp() : api.asUser();
   try {
-    const encodedTitle = encodeURIComponent(title);
     const byTitleRes = await client.requestConfluence(
-      route`/wiki/api/v2/spaces/${spaceId}/pages?title=${encodedTitle}&limit=10`
+      route`/wiki/api/v2/spaces/${spaceId}/pages?title=${title}&limit=10`
     );
     if (byTitleRes.ok) {
       const existing = await byTitleRes.json();
