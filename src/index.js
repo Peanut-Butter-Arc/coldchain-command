@@ -6,23 +6,23 @@ import {
   parseQrPayload
 } from './services/coldchainDomain.js';
 import {
-  appendAudit,
-  findBatchByIssueKey,
   getAuditLog,
   getBatch,
   getBatchQrToken,
   getMeta,
-  getOrCreateWebhookToken,
   getPolicyOverrides,
   listBatches,
   recordTelemetryReading,
   resetAndReseedBatches,
-  upsertBatch
+  upsertBatch,
+  appendAudit,
+  findBatchByIssueKey
 } from './services/storageService.js';
 import {
   executeJiraContingency,
   getAtlassianOverview,
   publishConfluenceHaccpReport,
+  rankConfluenceProtocols,
   searchConfluenceProtocols,
   seedAtlassianDemoScenario
 } from './services/atlassianSync.js';
@@ -43,7 +43,9 @@ async function buildContextSnapshot({ cloudId, batch, overview }) {
 
   const batchKeyword = batch?.category?.split('_')?.[0]?.toLowerCase() || 'haccp';
   const [protocols, policyOverrides] = await Promise.all([
-    searchConfluenceProtocols(batchKeyword),
+    overview?.confluenceProtocols
+      ? Promise.resolve(rankConfluenceProtocols(overview.confluenceProtocols, batchKeyword))
+      : searchConfluenceProtocols(batchKeyword, { siteOrigin: targetOverview.siteOrigin }),
     getPolicyOverrides()
   ]);
 
@@ -76,16 +78,15 @@ async function buildBatchTokenMap(batches) {
   return Object.fromEntries(entries);
 }
 
-resolver.define('getDashboardState', async ({ context }) => {
+resolver.define('getDashboardState', async ({ payload, context }) => {
   const issueKey = context?.extension?.issue?.key || null;
-  const configuredBatchId = context?.extension?.config?.batchId || null;
+  const configuredBatchId = context?.extension?.config?.batchId || payload?.configuredBatchId || null;
   const cloudId = context?.cloudId || null;
 
   // Sync overview/Confluence policies first so batches immediately reflect live Confluence edits.
-  const [overview, webhookUrl, webhookToken] = await Promise.all([
+  const [overview, webhookUrl] = await Promise.all([
     getAtlassianOverview(),
-    resolveWebhookUrl(),
-    getOrCreateWebhookToken()
+    resolveWebhookUrl()
   ]);
 
   const [batches, auditLog, meta] = await Promise.all([
@@ -94,9 +95,11 @@ resolver.define('getDashboardState', async ({ context }) => {
     getMeta()
   ]);
 
-  let matchedBatch = issueKey ? await findBatchByIssueKey(issueKey) : null;
-  if (!matchedBatch && configuredBatchId) {
-    matchedBatch = batches.find((b) => b.id === normalizeBatchId(configuredBatchId)) || null;
+  let matchedBatch = configuredBatchId
+    ? batches.find((b) => b.id === normalizeBatchId(configuredBatchId)) || null
+    : null;
+  if (!matchedBatch && issueKey) {
+    matchedBatch = await findBatchByIssueKey(issueKey);
   }
   if (!matchedBatch && batches.length > 0) {
     matchedBatch = batches[0];
@@ -112,7 +115,6 @@ resolver.define('getDashboardState', async ({ context }) => {
     issueKey,
     configuredBatchId,
     webhookUrl,
-    webhookToken,
     batchTokens,
     batches,
     matchedBatchId: matchedBatch?.id || null,
@@ -152,7 +154,8 @@ resolver.define('createBatch', async ({ payload }) => {
     return { ok: false, error: `Batch ${id} already exists.` };
   }
 
-  const initialTemp = Number(payload?.initialTempC ?? 2.8);
+  const parsedInitialTemp = Number(payload?.initialTempC ?? 2.8);
+  const initialTemp = Number.isFinite(parsedInitialTemp) ? parsedInitialTemp : 2.8;
   const parsedValueUsd = Number(payload?.valueUsd);
   const valueUsd = Number.isFinite(parsedValueUsd) && parsedValueUsd > 0 ? Math.round(parsedValueUsd) : 5000;
   const hubs = String(payload?.destinationHubs || 'Central-Kitchen-01')
@@ -177,7 +180,7 @@ resolver.define('createBatch', async ({ payload }) => {
     telemetry: [
       {
         timestamp: new Date().toISOString(),
-        temperatureC: Number.isFinite(initialTemp) ? initialTemp : 2.8,
+        temperatureC: initialTemp,
         checkpoint: payload?.checkpoint?.trim() || 'Origin Cold Dock',
         notes: 'Initial QR lot registration'
       }

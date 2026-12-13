@@ -276,7 +276,8 @@ export function normalizeBatchId(value) {
   return String(value || '')
     .trim()
     .toUpperCase()
-    .replace(/[^A-Z0-9_-]/g, '');
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 128);
 }
 
 function toOptionalNumber(val) {

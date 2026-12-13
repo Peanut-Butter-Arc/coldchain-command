@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 
-export default function QrBadgeCard({ batch, webhookUrl, batchToken, webhookToken }) {
+export default function QrBadgeCard({ batch, webhookUrl, batchToken }) {
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [mode, setMode] = useState('app');
   const [webhookPreset, setWebhookPreset] = useState('lookup');
   const [copiedType, setCopiedType] = useState('');
 
-  const scopedToken = batchToken || webhookToken || '';
+  const scopedToken = batchToken || '';
   const tokenParam = scopedToken ? `token=${encodeURIComponent(scopedToken)}&` : '';
   const tempParam =
     webhookPreset === 'critical'
@@ -141,14 +141,14 @@ export default function QrBadgeCard({ batch, webhookUrl, batchToken, webhookToke
         {copiedType === 'smartlink' ? 'Copied Smart Link URL!' : 'Copy Teamwork Graph Smart Link'}
       </button>
 
-      {webhookUrl && (
+      {webhookUrl && scopedToken && (
         <button
           type="button"
           className="btn"
           style={{ width: '100%', fontSize: 11 }}
           onClick={() => copyText('curl', curlCmd)}
         >
-          {copiedType === 'curl' ? 'Copied IoT Webhook cURL!' : 'Copy Live IoT Webhook cURL'}
+          {copiedType === 'curl' ? 'Copied Batch-Scoped cURL!' : 'Copy Batch-Scoped IoT cURL'}
         </button>
       )}
     </div>

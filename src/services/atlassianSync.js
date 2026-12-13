@@ -17,6 +17,27 @@ import {
   updateMeta
 } from './storageService.js';
 
+function resolveConfluenceWebUrl(item, baseUrl) {
+  const webui = item?._links?.webui;
+  if (!webui) return null;
+  if (/^https?:\/\//i.test(webui)) return webui;
+  const normalizedBase = baseUrl ? String(baseUrl).replace(/\/$/, '') : '/wiki';
+  const normalizedPath = webui.startsWith('/') ? webui : `/${webui}`;
+  return `${normalizedBase}${normalizedPath}`;
+}
+
+export function rankConfluenceProtocols(protocols = [], keyword = '') {
+  const term = String(keyword || '').trim().toLowerCase();
+  if (!term) return protocols.slice(0, 8);
+  return [...protocols]
+    .map((p) => {
+      const hay = `${p.title || ''} ${p.excerpt || ''}`.toLowerCase();
+      return { ...p, matchedKeyword: hay.includes(term) };
+    })
+    .sort((a, b) => Number(b.matchedKeyword) - Number(a.matchedKeyword))
+    .slice(0, 8);
+}
+
 /**
  * Fetches current Atlassian user, Jira projects, and recent ColdChain-related Jira issues.
  */
@@ -24,6 +45,7 @@ export async function getAtlassianOverview({ useAppAuth = false } = {}) {
   const client = useAppAuth ? api.asApp() : api.asUser();
   const result = {
     user: null,
+    siteOrigin: null,
     projects: [],
     recentIssues: [],
     confluenceSpaces: [],
@@ -75,7 +97,9 @@ export async function getAtlassianOverview({ useAppAuth = false } = {}) {
         let webUrl = `/browse/${iss.key}`;
         if (iss.self) {
           try {
-            webUrl = `${new URL(iss.self).origin}/browse/${iss.key}`;
+            const origin = new URL(iss.self).origin;
+            result.siteOrigin = result.siteOrigin || origin;
+            webUrl = `${origin}/browse/${iss.key}`;
           } catch {
             // Keep relative path fallback
           }
@@ -103,27 +127,31 @@ export async function getAtlassianOverview({ useAppAuth = false } = {}) {
     const spaceRes = await client.requestConfluence(route`/wiki/api/v2/spaces?limit=10`);
     if (spaceRes.ok) {
       const spaceJson = await spaceRes.json();
+      const wikiBase = spaceJson._links?.base || (result.siteOrigin ? `${result.siteOrigin}/wiki` : null);
       result.confluenceSpaces = (spaceJson.results || []).map((s) => ({
         id: s.id,
         key: s.key,
-        name: s.name
+        name: s.name,
+        webUrl: resolveConfluenceWebUrl(s, wikiBase)
       }));
     }
   } catch (err) {
     result.errors.push(`Confluence spaces error: ${err.message}`);
   }
 
-  result.confluenceProtocols = await searchConfluenceProtocols('', { useAppAuth });
+  result.confluenceProtocols = await searchConfluenceProtocols('', { useAppAuth, siteOrigin: result.siteOrigin });
   return result;
 }
 
 /**
  * Fetches Confluence pages via v2 listing (with cursor pagination) and CQL search when needed.
  */
-async function fetchCandidateConfluencePages(client) {
+async function fetchCandidateConfluencePages(client, siteOrigin = null) {
   const byId = new Map();
   let cursor = null;
   let pageFetches = 0;
+  let hadSuccessfulFetch = false;
+  let detectedWikiBase = siteOrigin ? `${siteOrigin}/wiki` : null;
 
   while (pageFetches < 2) {
     pageFetches += 1;
@@ -132,10 +160,12 @@ async function fetchCandidateConfluencePages(client) {
       : route`/wiki/api/v2/pages?limit=50&body-format=storage`;
     const res = await client.requestConfluence(reqRoute);
     if (!res.ok) break;
+    hadSuccessfulFetch = true;
     const json = await res.json();
+    detectedWikiBase = json._links?.base || detectedWikiBase;
     const results = json.results || [];
     for (const p of results) {
-      if (p?.id) byId.set(String(p.id), p);
+      if (p?.id) byId.set(String(p.id), { ...p, _wikiBase: detectedWikiBase });
     }
     const rawNext = json._links?.next;
     let nextCursor = null;
@@ -159,14 +189,18 @@ async function fetchCandidateConfluencePages(client) {
         route`/wiki/rest/api/content/search?cql=${cql}&expand=body.storage&limit=25`
       );
       if (cqlRes.ok) {
+        hadSuccessfulFetch = true;
         const cqlJson = await cqlRes.json();
+        const cqlBase = cqlJson._links?.base || detectedWikiBase;
         for (const c of cqlJson.results || []) {
           if (c?.id && !byId.has(String(c.id))) {
             byId.set(String(c.id), {
               id: c.id,
               title: c.title,
               spaceId: c.space?.id || c.spaceId || null,
-              body: c.body
+              body: c.body,
+              _links: c._links,
+              _wikiBase: cqlBase
             });
           }
         }
@@ -176,7 +210,7 @@ async function fetchCandidateConfluencePages(client) {
     }
   }
 
-  return [...byId.values()];
+  return { pages: [...byId.values()], hadSuccessfulFetch };
 }
 
 function isColdChainProtocolPage(title, plain) {
@@ -196,12 +230,12 @@ function isColdChainProtocolPage(title, plain) {
  * Retrieves Confluence pages matching HACCP / Cold Chain / SLA protocols
  * and syncs live threshold overrides into Forge KVS so Confluence edits drive risk math.
  */
-export async function searchConfluenceProtocols(keyword = '', { useAppAuth = false } = {}) {
+export async function searchConfluenceProtocols(keyword = '', { useAppAuth = false, siteOrigin = null } = {}) {
   const client = useAppAuth ? api.asApp() : api.asUser();
   const protocols = [];
   const rawPagesForPolicy = [];
   try {
-    const pages = await fetchCandidateConfluencePages(client);
+    const { pages, hadSuccessfulFetch } = await fetchCandidateConfluencePages(client, siteOrigin);
     const term = String(keyword || '').trim().toLowerCase();
 
     for (const p of pages) {
@@ -217,6 +251,7 @@ export async function searchConfluenceProtocols(keyword = '', { useAppAuth = fal
           id: p.id,
           title,
           spaceId: p.spaceId,
+          webUrl: resolveConfluenceWebUrl(p, p._wikiBase),
           excerpt: plain.slice(0, 260),
           matchedKeyword
         });
@@ -230,7 +265,8 @@ export async function searchConfluenceProtocols(keyword = '', { useAppAuth = fal
     if (rawPagesForPolicy.length > 0) {
       const parsed = parseConfluenceHaccpOverrides(rawPagesForPolicy);
       await savePolicyOverrides(parsed);
-    } else if (!term) {
+    } else if (!term && hadSuccessfulFetch) {
+      // Only clear cached policy overrides when Confluence responded cleanly and has no matching policy pages.
       await clearPolicyOverrides();
     }
   } catch {
@@ -242,23 +278,40 @@ export async function searchConfluenceProtocols(keyword = '', { useAppAuth = fal
 /**
  * Creates a Confluence page in storage format if one with the same title does not already exist.
  */
-async function ensureConfluencePage(spaceId, title, htmlBody, { useAppAuth = false } = {}) {
+async function ensureConfluencePage(spaceId, title, htmlBody, { useAppAuth = false, siteOrigin = null } = {}) {
   const client = useAppAuth ? api.asApp() : api.asUser();
+  const fallbackWikiBase = siteOrigin ? `${siteOrigin}/wiki` : null;
   try {
     const byTitleRes = await client.requestConfluence(
       route`/wiki/api/v2/spaces/${spaceId}/pages?title=${title}&limit=10`
     );
     if (byTitleRes.ok) {
       const existing = await byTitleRes.json();
+      const wikiBase = existing._links?.base || fallbackWikiBase;
       const found = (existing.results || []).find((p) => p.title === title);
-      if (found) return { id: found.id, title: found.title, created: false };
+      if (found) {
+        return {
+          id: found.id,
+          title: found.title,
+          webUrl: resolveConfluenceWebUrl(found, wikiBase),
+          created: false
+        };
+      }
     }
 
     const listRes = await client.requestConfluence(route`/wiki/api/v2/spaces/${spaceId}/pages?limit=50`);
     if (listRes.ok) {
       const existing = await listRes.json();
+      const wikiBase = existing._links?.base || fallbackWikiBase;
       const found = (existing.results || []).find((p) => p.title === title);
-      if (found) return { id: found.id, title: found.title, created: false };
+      if (found) {
+        return {
+          id: found.id,
+          title: found.title,
+          webUrl: resolveConfluenceWebUrl(found, wikiBase),
+          created: false
+        };
+      }
     }
 
     const createRes = await client.requestConfluence(route`/wiki/api/v2/pages`, {
@@ -276,7 +329,13 @@ async function ensureConfluencePage(spaceId, title, htmlBody, { useAppAuth = fal
     });
     if (createRes.ok) {
       const created = await createRes.json();
-      return { id: created.id, title: created.title, created: true };
+      const wikiBase = created._links?.base || fallbackWikiBase;
+      return {
+        id: created.id,
+        title: created.title,
+        webUrl: resolveConfluenceWebUrl(created, wikiBase),
+        created: true
+      };
     }
     return { error: `Confluence page create HTTP ${createRes.status}` };
   } catch (err) {
@@ -397,11 +456,12 @@ export async function executeJiraContingency({
   forceNewIssue = false
 }) {
   const client = useAppAuth ? api.asApp() : api.asUser();
-  const [policyOverrides, meta, overview] = await Promise.all([
-    getPolicyOverrides(),
+  // Sync Confluence policies inside getAtlassianOverview first so risk math reflects live Confluence edits.
+  const [meta, overview] = await Promise.all([
     getMeta(),
     getAtlassianOverview({ useAppAuth })
   ]);
+  const policyOverrides = await getPolicyOverrides();
   const risk = evaluateBatchRisk(batch, policyOverrides);
 
   const normalizedAction = String(actionType || risk.recommendedAction).toUpperCase();
@@ -580,7 +640,8 @@ export async function seedAtlassianDemoScenario() {
          <tr><td>Chilled Protein (HACCP-PROTEIN-02)</td><td>-1.5C - 3.0C</td><td>6.0C</td><td>30 min</td><td>Zero tolerance over 6.0C; immediate quarantine and SLA claim</td></tr>
          <tr><td>Fresh Produce (HACCP-PRODUCE-03)</td><td>1.0C - 6.0C</td><td>10.0C</td><td>90 min</td><td>Prioritize first-out branch distribution</td></tr>
          <tr><td>Cold Biologics (GDP-PHARMA-04)</td><td>2.0C - 8.0C</td><td>10.5C</td><td>20 min</td><td>Immediate cold-vault transfer & QA pharmacist sign-off</td></tr>
-       </table>`
+       </table>`,
+      { siteOrigin: overview.siteOrigin }
     );
     const slaPage = await ensureConfluencePage(
       space.id,
@@ -590,10 +651,11 @@ export async function seedAtlassianDemoScenario() {
          <li><strong>Lacteos Bajio Express:</strong> 100% replacement dispatch within 90 minutes + 25% SLA penalty recovery when excursion exceeds 45 min on CDMX routes.</li>
          <li><strong>Carnicos Occidente ColdLink:</strong> Automatic credit + backup cold-hub reroute if core temperature exceeds 6.0C.</li>
          <li><strong>Branch Kitchen Priority:</strong> Always protect Kitchen-Roma-01 and Kitchen-Polanco-04 peak dinner prep windows first.</li>
-       </ul>`
+       </ul>`,
+      { siteOrigin: overview.siteOrigin }
     );
     report.createdPages.push(haccpPage, slaPage);
-    await searchConfluenceProtocols('haccp');
+    await searchConfluenceProtocols('haccp', { siteOrigin: overview.siteOrigin });
   } else {
     report.warnings.push('No Confluence space found or user lacks Confluence access on this site.');
   }
@@ -635,12 +697,23 @@ export async function seedAtlassianDemoScenario() {
  * Publishes an auditable Confluence HACCP QA Compliance & Excursion Report for a batch.
  */
 export async function publishConfluenceHaccpReport({ batch, summaryNote }) {
-  const [overview, policyOverrides] = await Promise.all([getAtlassianOverview(), getPolicyOverrides()]);
-  const space = overview.confluenceSpaces[0];
-  if (!space) {
+  const [overview, meta] = await Promise.all([getAtlassianOverview(), getMeta()]);
+  const spaces = overview.confluenceSpaces || [];
+  if (spaces.length === 0) {
     return { ok: false, error: 'No accessible Confluence space found on this site.' };
   }
 
+  const preferredSpaceIds = new Set(
+    (overview.confluenceProtocols || []).map((p) => String(p.spaceId || '')).filter(Boolean)
+  );
+  const orderedSpaces = [...spaces].sort((a, b) => {
+    const score = (s) =>
+      (meta?.confluenceSpaceKey && s.key === meta.confluenceSpaceKey ? 2 : 0) +
+      (preferredSpaceIds.has(String(s.id)) ? 1 : 0);
+    return score(b) - score(a);
+  });
+
+  const policyOverrides = await getPolicyOverrides();
   const risk = evaluateBatchRisk(batch, policyOverrides);
   const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
   const title = `ColdChain QA Report: ${batch.id} (${stamp} UTC)`;
@@ -669,24 +742,45 @@ export async function publishConfluenceHaccpReport({ batch, summaryNote }) {
       ${rows}
     </table>`;
 
-  const created = await ensureConfluencePage(space.id, title, html);
+  let targetSpace = orderedSpaces[0];
+  let created = { error: 'No accessible Confluence space found on this site.' };
+  for (const candidateSpace of orderedSpaces) {
+    const attempt = await ensureConfluencePage(candidateSpace.id, title, html, {
+      siteOrigin: overview.siteOrigin
+    });
+    created = attempt;
+    if (!attempt.error) {
+      targetSpace = candidateSpace;
+      break;
+    }
+  }
   if (created.error) {
     return { ok: false, error: created.error };
+  }
+
+  const primaryIssueKey = Array.isArray(batch.linkedIssues) ? batch.linkedIssues[0] : null;
+  if (primaryIssueKey) {
+    const reportRef = created.webUrl ? `${created.title} (${created.webUrl})` : created.title;
+    await addJiraComment({
+      issueKey: primaryIssueKey,
+      text: `Published Confluence HACCP QA Audit Report: ${reportRef} in space ${targetSpace.key}.`
+    }).catch(() => {});
   }
 
   await appendAudit({
     type: 'CONFLUENCE_QA_REPORT',
     batchId: batch.id,
     actor: 'ColdChain Commander',
-    message: `Published Confluence QA report "${title}" in space ${space.key}`
+    message: `Published Confluence QA report "${title}" in space ${targetSpace.key}`
   });
 
   return {
     ok: true,
     pageId: created.id,
     title: created.title,
-    spaceKey: space.key,
-    spaceId: space.id
+    webUrl: created.webUrl || null,
+    spaceKey: targetSpace.key,
+    spaceId: targetSpace.id
   };
 }
 

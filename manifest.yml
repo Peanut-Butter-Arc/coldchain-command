@@ -63,7 +63,7 @@ modules:
       subdomains: true
       patterns:
         - >-
-          https:\/\/([\w\.-]+\.)?coldchain-command\.app\/lot\/([0-9a-zA-Z_-]{2,128})(?:\/.*)?$
+          ^https:\/\/([\w\.-]+\.)?coldchain-command\.app\/lot\/([0-9a-zA-Z_-]{2,128})(?:\/.*)?$
   rovo:agent:
     - key: coldchain-commander
       name: ColdChain Commander

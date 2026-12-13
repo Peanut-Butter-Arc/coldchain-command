@@ -170,7 +170,19 @@ export default function ContextGraphCard({ batch, connectedContext }) {
               <ul className="mini-list" style={{ marginTop: 6 }}>
                 {protocols.slice(0, 5).map((p) => (
                   <li key={p.id}>
-                    <strong>{p.title}</strong> — <span style={{ color: '#5e6c84' }}>{p.excerpt.slice(0, 120)}...</span>
+                    {p.webUrl ? (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: '2px 8px', fontSize: 11.5, marginRight: 6 }}
+                        onClick={() => router.open(p.webUrl)}
+                      >
+                        {p.title} ↗
+                      </button>
+                    ) : (
+                      <strong>{p.title}</strong>
+                    )}{' '}
+                    — <span style={{ color: '#5e6c84' }}>{p.excerpt.slice(0, 120)}...</span>
                   </li>
                 ))}
               </ul>

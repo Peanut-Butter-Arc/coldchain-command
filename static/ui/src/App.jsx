@@ -18,6 +18,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState('');
   const [toast, setToast] = useState(null);
+  const [lastReport, setLastReport] = useState(null);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [projectKeyOverride, setProjectKeyOverride] = useState('');
@@ -36,16 +37,21 @@ export default function App() {
       if (ctx?.extension?.isConfiguring) {
         setIsConfiguringMacro(true);
       }
-      const data = await invoke('getDashboardState');
+      const ctxConfiguredId = ctx?.extension?.config?.batchId || null;
+      const data = await invoke('getDashboardState', { configuredBatchId: ctxConfiguredId });
       setState(data);
       setSelectedContext(data.connectedContext);
 
-      const configuredId = ctx?.extension?.config?.batchId || data.configuredBatchId;
+      const configuredId = ctxConfiguredId || data.configuredBatchId;
       if (configuredId) {
         setMacroConfigBatchId(configuredId);
       }
-      const defaultBatch = data.matchedBatchId || data.batches?.[0]?.id || null;
-      setSelectedId((prev) => (prev && data.batches?.some((b) => b.id === prev) ? prev : defaultBatch));
+      const matchedConfigured =
+        configuredId && data.batches?.find((b) => b.id === configuredId.toUpperCase())?.id;
+      const defaultBatch = matchedConfigured || data.matchedBatchId || data.batches?.[0]?.id || null;
+      setSelectedId((prev) =>
+        prev && data.batches?.some((b) => b.id === prev) ? prev : defaultBatch
+      );
       if (data.connectedContext?.jiraProjects?.[0]?.key) {
         setProjectKeyOverride((prev) => prev || data.connectedContext.jiraProjects[0].key);
       }
@@ -72,8 +78,8 @@ export default function App() {
     [sortedBatches, selectedId]
   );
 
-  const handleSelectBatch = async (batchId) => {
-    setSelectedId(batchId);
+  const refreshBatchContext = useCallback(async (batchId) => {
+    if (!batchId) return;
     try {
       const res = await invoke('getBatchContext', { batchId });
       if (res?.ok && res.connectedContext) {
@@ -92,6 +98,11 @@ export default function App() {
     } catch {
       // Keep existing context snapshot on transient failure
     }
+  }, []);
+
+  const handleSelectBatch = async (batchId) => {
+    setSelectedId(batchId);
+    await refreshBatchContext(batchId);
   };
 
   const handleCreateBatch = async (payload) => {
@@ -110,6 +121,7 @@ export default function App() {
       }));
       if (res.batch?.id) {
         setSelectedId(res.batch.id);
+        await refreshBatchContext(res.batch.id);
       }
       showToast(`Registered ${res.batch.id} and generated traceable QR label.`);
     } catch (err) {
@@ -135,6 +147,7 @@ export default function App() {
       }));
       if (res.batch?.id) {
         setSelectedId(res.batch.id);
+        await refreshBatchContext(res.batch.id);
       }
       showToast(
         res.mode === 'lookup'
@@ -167,6 +180,7 @@ export default function App() {
         batchTokens: res.batchTokens || prev.batchTokens,
         auditLog: res.auditLog || prev.auditLog
       }));
+      await refreshBatchContext(res.batch?.id || activeBatch.id);
       showToast(
         `${res.updatedExisting ? 'Updated existing' : 'Created'} Jira issue ${res.issueKey} (${res.actionType}) for ${activeBatch.id}.`
       );
@@ -190,6 +204,12 @@ export default function App() {
         ...prev,
         auditLog: res.auditLog || prev.auditLog
       }));
+      setLastReport({
+        batchId: activeBatch.id,
+        title: res.title,
+        webUrl: res.webUrl || null,
+        spaceKey: res.spaceKey
+      });
       showToast(`Published Confluence QA report "${res.title}" in space ${res.spaceKey}.`);
       await loadDashboard();
     } catch (err) {
@@ -233,9 +253,10 @@ export default function App() {
   };
 
   const resolvedModuleKey = bridgeModuleKey || state?.moduleKey;
+  const isMacroView = resolvedModuleKey === 'coldchain-live-macro';
   const isCompactPanel =
     resolvedModuleKey === 'coldchain-issue-panel' ||
-    resolvedModuleKey === 'coldchain-live-macro' ||
+    isMacroView ||
     Boolean(state?.issueKey);
 
   if (loading && !state) {
@@ -353,8 +374,18 @@ export default function App() {
       </div>
 
       {toast && (
-        <div className={`toast ${toast.isError ? 'error' : ''}`}>
-          {toast.text}
+        <div className={`toast ${toast.isError ? 'error' : ''}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+          <span>{toast.text}</span>
+          {!toast.isError && lastReport?.webUrl && (
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: '3px 9px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+              onClick={() => router.open(lastReport.webUrl)}
+            >
+              Open QA Report in Confluence ↗
+            </button>
+          )}
         </div>
       )}
 
@@ -387,7 +418,7 @@ export default function App() {
         </div>
       )}
 
-      {isCompactPanel && sortedBatches.length > 1 && (
+      {isCompactPanel && !isMacroView && sortedBatches.length > 1 && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
           {sortedBatches.map((b) => (
             <button
@@ -559,7 +590,7 @@ export default function App() {
                     )}
 
                     <div className="action-row" style={{ marginTop: 14, alignItems: 'center' }}>
-                      {projects.length > 0 && (
+                      {!isMacroView && projects.length > 0 && (
                         <select
                           value={projectKeyOverride}
                           onChange={(e) => setProjectKeyOverride(e.target.value)}
@@ -577,30 +608,34 @@ export default function App() {
                           ))}
                         </select>
                       )}
-                      <button
-                        type="button"
-                        className="btn btn-success"
-                        disabled={Boolean(busyAction)}
-                        onClick={() => handleDispatch('APPROVE_RELEASE')}
-                      >
-                        Approve Release
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-warning"
-                        disabled={Boolean(busyAction)}
-                        onClick={() => handleDispatch('EXPEDITE_ROUTING')}
-                      >
-                        Expedite Dock Transfer
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        disabled={Boolean(busyAction)}
-                        onClick={() => handleDispatch('QUARANTINE_REPLACE')}
-                      >
-                        Quarantine &amp; Replace
-                      </button>
+                      {!isMacroView && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-success"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => handleDispatch('APPROVE_RELEASE')}
+                          >
+                            Approve Release
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-warning"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => handleDispatch('EXPEDITE_ROUTING')}
+                          >
+                            Expedite Dock Transfer
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => handleDispatch('QUARANTINE_REPLACE')}
+                          >
+                            Quarantine &amp; Replace
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         className="btn"
@@ -609,6 +644,15 @@ export default function App() {
                       >
                         {busyAction === 'report' ? 'Publishing...' : 'Publish Confluence QA Report'}
                       </button>
+                      {lastReport?.batchId === activeBatch.id && lastReport?.webUrl && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => router.open(lastReport.webUrl)}
+                        >
+                          Open QA Report ↗
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -616,7 +660,6 @@ export default function App() {
                     batch={activeBatch}
                     webhookUrl={state?.webhookUrl}
                     batchToken={state?.batchTokens?.[activeBatch.id]}
-                    webhookToken={state?.webhookToken}
                   />
                 </div>
               </div>

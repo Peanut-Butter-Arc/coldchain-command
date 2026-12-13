@@ -6,7 +6,12 @@ import { getBatch, getPolicyOverrides } from './services/storageService.js';
  * when pasted inside Jira issues, Confluence pages, or Atlassian search.
  */
 export async function resolveColdChainSmartLink(request) {
-  const urls = request?.payload?.urls || [];
+  const payload = request?.payload || {};
+  const urls = Array.isArray(payload.urls)
+    ? payload.urls
+    : payload.url
+      ? [payload.url]
+      : [];
   const policyOverrides = await getPolicyOverrides();
   const entities = await Promise.all(urls.map((url) => resolveSingleUrl(url, policyOverrides)));
   return { entities };
@@ -36,7 +41,7 @@ async function resolveSingleUrl(url, policyOverrides) {
   const updatedAt = lastReading?.timestamp || new Date().toISOString();
 
   return {
-    identifier: { id: batch.id, url },
+    identifier: { url },
     meta: { access: 'granted', visibility: 'public' },
     entity: {
       schemaVersion: '2.0',

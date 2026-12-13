@@ -1,4 +1,4 @@
-import { evaluateBatchRisk, parseQrPayload } from './services/coldchainDomain.js';
+import { evaluateBatchRisk, parseQrPayload, buildSmartLinkUrl } from './services/coldchainDomain.js';
 import { getBatch, getPolicyOverrides, recordTelemetryReading } from './services/storageService.js';
 import {
   executeJiraContingency,
@@ -23,7 +23,8 @@ export async function inspectBatchContext(payload, context) {
   }
 
   const overview = await getAtlassianOverview();
-  const protocols = await searchConfluenceProtocols(initialBatch.category.split('_')[0].toLowerCase());
+  const categoryPrefix = (initialBatch.category || 'DAIRY_FRESH').split('_')[0].toLowerCase();
+  const protocols = await searchConfluenceProtocols(categoryPrefix);
   const [policyOverrides, batch] = await Promise.all([getPolicyOverrides(), getBatch(batchId)]);
   const activeBatch = batch || initialBatch;
   const twg = await fetchTeamworkGraphContext({
@@ -38,7 +39,7 @@ export async function inspectBatchContext(payload, context) {
     batch: {
       id: activeBatch.id,
       qrUri: activeBatch.qrUri,
-      smartLinkUrl: activeBatch.smartLinkUrl,
+      smartLinkUrl: activeBatch.smartLinkUrl || buildSmartLinkUrl(activeBatch.id),
       productName: activeBatch.productName,
       category: activeBatch.category,
       supplier: activeBatch.supplier,
@@ -75,7 +76,11 @@ export async function evaluateThermalRisk(payload) {
   if (!batch) {
     return { ok: false, error: `Batch ${batchId || '(missing)'} not found.` };
   }
-  const policyOverrides = await getPolicyOverrides();
+  let policyOverrides = await getPolicyOverrides();
+  if (!policyOverrides) {
+    await searchConfluenceProtocols('');
+    policyOverrides = await getPolicyOverrides();
+  }
   return {
     ok: true,
     ...evaluateBatchRisk(batch, policyOverrides)

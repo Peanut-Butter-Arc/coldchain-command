@@ -108,6 +108,14 @@ export default function ThermalChart({ batch }) {
           const color = isCritical ? '#c9372c' : isWarn ? '#d97706' : '#1f845a';
           const labelStep = readings.length <= 5 ? 1 : Math.ceil(readings.length / 4);
           const showXLabel = idx === 0 || idx === readings.length - 1 || idx % labelStep === 0;
+          const xAnchor =
+            readings.length > 1
+              ? idx === 0
+                ? 'start'
+                : idx === readings.length - 1
+                  ? 'end'
+                  : 'middle'
+              : 'middle';
           const placeBelow = cy - 10 < padT + 4;
           const labelY = placeBelow ? cy + 15 : cy - 8;
           return (
@@ -119,7 +127,7 @@ export default function ThermalChart({ batch }) {
                 {r.temperatureC.toFixed(1)}°
               </text>
               {showXLabel && (
-                <text x={cx} y={h - 12} textAnchor="middle" fontSize="9" fill="#5e6c84">
+                <text x={cx} y={h - 12} textAnchor={xAnchor} fontSize="9" fill="#5e6c84">
                   <title>{r.checkpoint}</title>
                   {shortenCheckpoint(r.checkpoint)}
                 </text>

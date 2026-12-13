@@ -1,6 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { kvs } from '@forge/kvs';
-import { buildSeedBatches, evaluateBatchRisk, normalizeBatchId } from './coldchainDomain.js';
+import { buildSeedBatches, buildSmartLinkUrl, evaluateBatchRisk, normalizeBatchId } from './coldchainDomain.js';
 
 const INDEX_KEY = 'coldchain:index';
 const AUDIT_KEY = 'coldchain:audit';
@@ -134,7 +134,12 @@ export async function getBatch(batchId) {
 export async function upsertBatch(batch) {
   const [ids, policyOverrides] = await Promise.all([ensureInitialized(), getPolicyOverrides()]);
   const normalized = normalizeBatchId(batch.id);
-  const record = { ...batch, id: normalized, qrUri: batch.qrUri || `coldchain://lot/${normalized}` };
+  const record = {
+    ...batch,
+    id: normalized,
+    qrUri: batch.qrUri || `coldchain://lot/${normalized}`,
+    smartLinkUrl: batch.smartLinkUrl || buildSmartLinkUrl(normalized)
+  };
   await kvs.set(batchKey(normalized), record);
 
   if (!ids.includes(normalized)) {
@@ -153,6 +158,7 @@ export async function recordTelemetryReading({ batchId, temperatureC, checkpoint
     batch = {
       id: normalized,
       qrUri: `coldchain://lot/${normalized}`,
+      smartLinkUrl: buildSmartLinkUrl(normalized),
       productName: `Field-Scanned Cold Lot (${normalized})`,
       category: 'DAIRY_FRESH',
       supplier: 'Field QR Onboarding',
