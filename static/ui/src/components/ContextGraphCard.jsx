@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { router } from '@forge/bridge';
 
-export default function ContextGraphCard({ batch, connectedContext }) {
+export default function ContextGraphCard({ batch, connectedContext, onAskRovo }) {
   const [selectedNode, setSelectedNode] = useState('twg');
 
   const twg = connectedContext?.teamworkGraph || {};
@@ -290,7 +290,19 @@ export default function ContextGraphCard({ batch, connectedContext }) {
             <strong>ColdChain Commander (Rovo Agent) &amp; ColdChain Ops MCP</strong>
             <ul className="mini-list" style={{ marginTop: 6 }}>
               <li>Tools exposed: <span className="code-chip">inspect-batch-context</span>, <span className="code-chip">evaluate-thermal-risk</span>, <span className="code-chip">log-qr-telemetry</span>, <span className="code-chip">execute-contingency</span>, <span className="code-chip">publish-haccp-report</span></li>
-              <li>Ask Rovo: <span className="code-chip">Assess cold-chain batch {batch?.id} and publish Confluence QA report</span></li>
+              <li>
+                Ask Rovo: <span className="code-chip">Assess cold-chain batch {batch?.id} and publish Confluence QA report</span>
+                {onAskRovo && batch?.id && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ padding: '2px 8px', fontSize: 11, marginLeft: 8 }}
+                    onClick={() => onAskRovo(`Assess cold-chain batch ${batch.id} and publish Confluence QA report`)}
+                  >
+                    Open in Rovo ↗
+                  </button>
+                )}
+              </li>
             </ul>
           </div>
         )}

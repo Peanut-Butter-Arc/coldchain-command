@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { invoke, router, view } from '@forge/bridge';
+import { invoke, router, rovo, view } from '@forge/bridge';
 import ThermalChart from './components/ThermalChart.jsx';
 import QrBadgeCard from './components/QrBadgeCard.jsx';
 import QrScannerModal from './components/QrScannerModal.jsx';
@@ -7,6 +7,18 @@ import CreateBatchModal from './components/CreateBatchModal.jsx';
 import ContextGraphCard from './components/ContextGraphCard.jsx';
 
 const RISK_ORDER = { CRITICAL: 0, WARNING: 1, NOMINAL: 2 };
+const DISPOSITION_LABELS = {
+  QUARANTINED_REPLACED: 'Quarantined & Replaced',
+  EXPEDITED: 'Expedited Transfer',
+  CLEARED: 'Cleared for Release',
+  ACTION_REQUIRED: 'Action Required',
+  MONITORING: 'Monitoring',
+  DISPATCHED: 'Dispatched'
+};
+
+function formatDisposition(value) {
+  return DISPOSITION_LABELS[value] || String(value || 'Monitoring').replace(/_/g, ' ');
+}
 
 export default function App() {
   const [state, setState] = useState(null);
@@ -22,6 +34,8 @@ export default function App() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [projectKeyOverride, setProjectKeyOverride] = useState('');
+  const [queueFilter, setQueueFilter] = useState('ALL');
+  const [queueQuery, setQueueQuery] = useState('');
 
   const showToast = (text, isError = false) => {
     setToast({ text, isError });
@@ -72,6 +86,18 @@ export default function App() {
       (a, b) => (RISK_ORDER[a.risk?.riskLevel] ?? 9) - (RISK_ORDER[b.risk?.riskLevel] ?? 9)
     );
   }, [state?.batches]);
+
+  const filteredBatches = useMemo(() => {
+    const q = queueQuery.trim().toLowerCase();
+    return sortedBatches.filter((b) => {
+      if (queueFilter !== 'ALL' && b.risk?.riskLevel !== queueFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = `${b.id} ${b.productName} ${b.supplier} ${(b.destinationHubs || []).join(' ')}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [sortedBatches, queueFilter, queueQuery]);
 
   const activeBatch = useMemo(
     () => sortedBatches.find((b) => b.id === selectedId) || sortedBatches[0] || null,
@@ -210,7 +236,11 @@ export default function App() {
         webUrl: res.webUrl || null,
         spaceKey: res.spaceKey
       });
-      showToast(`Published Confluence QA report "${res.title}" in space ${res.spaceKey}.`);
+      showToast(
+        res.created === false
+          ? `Confluence QA report "${res.title}" already exists in space ${res.spaceKey}.`
+          : `Published Confluence QA report "${res.title}" in space ${res.spaceKey}.`
+      );
       await loadDashboard();
     } catch (err) {
       showToast(`Publish report error: ${err?.message || String(err)}`, true);
@@ -249,6 +279,24 @@ export default function App() {
       showToast(`Reset failed: ${err?.message || String(err)}`, true);
     } finally {
       setBusyAction('');
+    }
+  };
+
+  const handleOpenRovo = async (promptText) => {
+    try {
+      const enabled = await rovo.isEnabled().catch(() => true);
+      if (!enabled) {
+        showToast('Rovo Chat is not enabled on this Atlassian site.', true);
+        return;
+      }
+      await rovo.open({
+        type: 'forge',
+        agentKey: 'coldchain-commander',
+        agentName: 'ColdChain Commander',
+        prompt: promptText
+      });
+    } catch {
+      showToast('Open "Ask Rovo" in the top Atlassian bar and select ColdChain Commander.');
     }
   };
 
@@ -347,18 +395,14 @@ export default function App() {
               <button
                 type="button"
                 className="btn"
-                onClick={handleSeedDemo}
+                onClick={() =>
+                  handleOpenRovo(
+                    `Assess cold-chain batch ${activeBatch?.id || 'LOT-MX-402'} and check affected Jira hubs`
+                  )
+                }
                 disabled={Boolean(busyAction)}
               >
-                {busyAction === 'seed' ? 'Seeding...' : 'Provision Demo Scenario'}
-              </button>
-                <button
-                type="button"
-                className="btn"
-                onClick={handleResetDemo}
-                disabled={Boolean(busyAction)}
-              >
-                Reset Telemetry
+                Ask ColdChain Commander ↗
               </button>
               <button
                 type="button"
@@ -372,6 +416,32 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {!isCompactPanel && (
+        <div className="sandbox-strip">
+          <span className="sandbox-label">
+            <strong>Judge Sandbox:</strong> Seed Confluence HACCP/SLA protocols &amp; Jira dispatches in 1 click or restore baseline lots.
+          </span>
+          <div className="toolbar">
+            <button
+              type="button"
+              className="btn btn-subtle"
+              onClick={handleSeedDemo}
+              disabled={Boolean(busyAction)}
+            >
+              {busyAction === 'seed' ? 'Seeding...' : 'Provision Demo Scenario'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              onClick={handleResetDemo}
+              disabled={Boolean(busyAction)}
+            >
+              Reset Telemetry
+            </button>
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div className={`toast ${toast.isError ? 'error' : ''}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
@@ -442,7 +512,30 @@ export default function App() {
                 <h3 className="card-title">Live Shipment Queue</h3>
                 <span className="pill pill-INFO">Sorted by Risk</span>
               </div>
-              {sortedBatches.map((b) => (
+              {sortedBatches.length > 1 && (
+                <div className="queue-controls">
+                  <input
+                    className="queue-search"
+                    type="search"
+                    value={queueQuery}
+                    onChange={(e) => setQueueQuery(e.target.value)}
+                    placeholder="Filter by lot, product, supplier, hub..."
+                  />
+                  <div className="filter-pills">
+                    {['ALL', 'CRITICAL', 'WARNING', 'NOMINAL'].map((tier) => (
+                      <button
+                        key={tier}
+                        type="button"
+                        className={`filter-chip ${queueFilter === tier ? 'active' : ''}`}
+                        onClick={() => setQueueFilter(tier)}
+                      >
+                        {tier === 'ALL' ? `All (${sortedBatches.length})` : tier}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {filteredBatches.map((b) => (
                 <div
                   key={b.id}
                   className={`batch-item ${activeBatch?.id === b.id ? 'active' : ''}`}
@@ -461,6 +554,11 @@ export default function App() {
                   </div>
                 </div>
               ))}
+              {filteredBatches.length === 0 && (
+                <div style={{ color: '#5e6c84', fontSize: 12, padding: '8px 2px' }}>
+                  No lots match current filter.
+                </div>
+              )}
             </div>
 
             <div className="card">
@@ -565,7 +663,7 @@ export default function App() {
                         <strong>Shelf Life Left:</strong> {activeBatch.risk?.remainingShelfLifeHours}h
                       </span>
                       <span>
-                        <strong>Disposition:</strong> {activeBatch.disposition}
+                        <strong>Disposition:</strong> {formatDisposition(activeBatch.disposition)}
                       </span>
                     </div>
 
@@ -664,7 +762,11 @@ export default function App() {
                 </div>
               </div>
 
-              <ContextGraphCard batch={activeBatch} connectedContext={selectedContext} />
+              <ContextGraphCard
+                batch={activeBatch}
+                connectedContext={selectedContext}
+                onAskRovo={!isMacroView ? handleOpenRovo : undefined}
+              />
 
               {!isCompactPanel && (
                 <div className="card">
@@ -673,18 +775,42 @@ export default function App() {
                     <span className="pill pill-MCP">coldchain-commander • coldchain-mcp</span>
                   </div>
                   <p style={{ margin: '0 0 8px', color: '#5e6c84' }}>
-                    Open <strong>Rovo Chat</strong> in Jira/Confluence or enable <strong>ColdChain Ops MCP</strong> in Rovo Studio and try:
+                    Launch <strong>ColdChain Commander</strong> directly in Rovo Chat or invoke <strong>ColdChain Ops MCP</strong> tools in Rovo Studio:
                   </p>
                   <ul className="mini-list">
                     <li>
                       <span className="code-chip">
                         Assess cold-chain batch {activeBatch.id} and check affected Jira hubs
-                      </span>
+                      </span>{' '}
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={{ padding: '2px 8px', fontSize: 11 }}
+                        onClick={() =>
+                          handleOpenRovo(
+                            `Assess cold-chain batch ${activeBatch.id} and check affected Jira hubs`
+                          )
+                        }
+                      >
+                        Run in Rovo ↗
+                      </button>
                     </li>
                     <li>
                       <span className="code-chip">
-                        Log a QR scan for {activeBatch.id} at 8.7C at Dock-B and dispatch replacement if critical
-                      </span>
+                        Evaluate thermal risk for {activeBatch.id} and publish Confluence QA report
+                      </span>{' '}
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={{ padding: '2px 8px', fontSize: 11 }}
+                        onClick={() =>
+                          handleOpenRovo(
+                            `Evaluate thermal risk for ${activeBatch.id} and publish Confluence QA report`
+                          )
+                        }
+                      >
+                        Run in Rovo ↗
+                      </button>
                     </li>
                   </ul>
                   {state?.webhookUrl && (

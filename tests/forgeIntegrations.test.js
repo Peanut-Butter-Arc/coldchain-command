@@ -196,7 +196,7 @@ await mock.module('@forge/api', {
 });
 
 const { getBatchQrToken, getOrCreateWebhookToken, getBatch, getPolicyOverrides, recordTelemetryReading } = await import('../src/services/storageService.js');
-const { getAtlassianOverview, executeJiraContingency, publishConfluenceHaccpReport, searchConfluenceProtocols } = await import('../src/services/atlassianSync.js');
+const { getAtlassianOverview, executeJiraContingency, normalizeContingencyAction, publishConfluenceHaccpReport, searchConfluenceProtocols, seedAtlassianDemoScenario } = await import('../src/services/atlassianSync.js');
 const { handleQrIntakeWebhook, handleJiraIssueCreated } = await import('../src/triggers.js');
 const { resolveColdChainSmartLink } = await import('../src/smartLinks.js');
 const { evaluateThermalRisk, inspectBatchContext, logQrTelemetry, executeContingency, publishHaccpReport } = await import('../src/rovoActions.js');
@@ -433,4 +433,68 @@ test('createBatch sanitizes non-numeric initialTempC and Rovo actions execute en
 
   const qaPage = await publishHaccpReport({ batchId: 'LOT-QA-500' });
   assert.equal(qaPage.ok, true);
+});
+
+test('executeJiraContingency normalizes shorthand Rovo aliases and rejects silent CLEARED fallback', async () => {
+  resetTestState();
+
+  assert.equal(normalizeContingencyAction('EXPEDITE', 'APPROVE_RELEASE'), 'EXPEDITE_ROUTING');
+  assert.equal(normalizeContingencyAction('RELEASE', 'QUARANTINE_REPLACE'), 'APPROVE_RELEASE');
+  assert.equal(normalizeContingencyAction('UNKNOWN_ACTION', 'QUARANTINE_REPLACE'), 'QUARANTINE_REPLACE');
+
+  const mxBatch = await getBatch('LOT-MX-402');
+  const expediteRes = await executeJiraContingency({ batch: mxBatch, actionType: 'EXPEDITE' });
+  assert.equal(expediteRes.ok, true);
+  assert.equal(expediteRes.actionType, 'EXPEDITE_ROUTING');
+  assert.equal(expediteRes.batch.disposition, 'EXPEDITED');
+
+  const createReq = apiRequests.find((r) => r.path.endsWith('/rest/api/3/issue') && r.method === 'POST');
+  assert.match(createReq.body.fields.summary, /^\[COLDCHAIN EXPEDITE\]/);
+});
+
+test('seedAtlassianDemoScenario falls back to writable Confluence space and trigger matches Smart Link & custom batch IDs', async () => {
+  resetTestState();
+
+  mockState.extraSpaces = [{ id: 'sp-2', key: 'QA', name: 'QA Compliance', _links: { webui: '/spaces/QA' } }];
+  mockState.failCreateSpaceIds.add('sp-1');
+
+  const seedReport = await seedAtlassianDemoScenario();
+  assert.equal(seedReport.confluenceSpaceKey, 'QA');
+  assert.equal(seedReport.createdPages.length, 2);
+
+  // Trigger matches Smart Link URL for LOT-PUE-115
+  apiRequests.length = 0;
+  await handleJiraIssueCreated({
+    issue: {
+      key: 'CLSD-111',
+      fields: {
+        summary: 'Check shipment https://coldchain-command.app/lot/LOT-PUE-115',
+        labels: []
+      }
+    }
+  });
+  assert.ok(apiRequests.find((r) => r.path.includes('/issue/CLSD-111/comment')));
+
+  // Trigger also matches custom non-LOT- batch ID registered in KVS
+  await uiResolverHandler({
+    call: {
+      functionKey: 'createBatch',
+      payload: { id: 'DAIRY-900', productName: 'Custom Yogurt Batch', initialTempC: 3.0, valueUsd: 4000 }
+    },
+    context: {}
+  });
+  apiRequests.length = 0;
+  await handleJiraIssueCreated({
+    issue: {
+      key: 'CLSD-112',
+      fields: {
+        summary: 'Temperature spike reported on DAIRY-900 at dock',
+        labels: []
+      }
+    }
+  });
+  assert.ok(
+    apiRequests.find((r) => r.path.includes('/issue/CLSD-112/comment')),
+    'Trigger should auto-triage registered custom batch IDs mentioned in Jira issues'
+  );
 });

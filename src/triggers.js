@@ -1,6 +1,7 @@
 import { evaluateBatchRisk, parseQrPayload } from './services/coldchainDomain.js';
 import {
   appendAudit,
+  findMentionedBatchId,
   getBatch,
   getPolicyOverrides,
   linkJiraIssueToBatch,
@@ -123,12 +124,14 @@ export async function handleJiraIssueCreated(event) {
   const descriptionText = JSON.stringify(issue.fields?.description || '');
   const combined = `${summary} ${descriptionText}`;
 
-  const match = combined.match(/coldchain:\/\/lot\/([A-Z0-9_-]+)|\b(LOT-[A-Z0-9_-]+)\b/i);
-  const rawId = match?.[1] || match?.[2];
-  if (!rawId) return;
+  const match = combined.match(
+    /coldchain:\/\/lot\/([A-Z0-9_-]+)|coldchain-command\.app\/lot\/([A-Z0-9_-]+)|\b(LOT-[A-Z0-9_-]+)\b/i
+  );
+  const rawId = match?.[1] || match?.[2] || match?.[3];
+  const parsedBatchId = rawId ? parseQrPayload(rawId).batchId : await findMentionedBatchId(combined);
+  if (!parsedBatchId) return;
 
-  const { batchId } = parseQrPayload(rawId);
-  const batch = await getBatch(batchId);
+  const batch = await getBatch(parsedBatchId);
   if (!batch) return;
   if (Array.isArray(batch.linkedIssues) && batch.linkedIssues.includes(issueKey)) {
     return;

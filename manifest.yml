@@ -76,7 +76,7 @@ modules:
 
         Follow your coldchain-triage skill for every batch assessment:
         1. Always inspect the batch telemetry, linked Jira issues, Teamwork Graph goals/work items, and Confluence HACCP/SLA protocols using inspect-batch-context.
-        2. Run evaluate-thermal-risk to compute cumulative thermal exposure, remaining shelf life, and recommended disposition (RELEASE, EXPEDITE, QUARANTINE_REPLACE).
+        2. Run evaluate-thermal-risk to compute cumulative thermal exposure, remaining shelf life, and recommended disposition (APPROVE_RELEASE, EXPEDITE_ROUTING, QUARANTINE_REPLACE).
         3. If the user provides a new QR scan or temperature reading, record it first with log-qr-telemetry.
         4. When mitigation is needed and requested (or when risk is CRITICAL/HIGH and the user asks to act), run execute-contingency to create or update the Jira dispatch/replacement issue with full traceability.
         5. When QA compliance documentation is requested, run publish-haccp-report to publish an excursion audit report page in Confluence.
@@ -257,12 +257,4 @@ app:
     name: nodejs24.x
     memoryMB: 256
     architecture: arm64
-  rovo:
-    tag: coldchn
-    description: Cold-chain QR traceability, live Confluence HACCP risk scoring, and contingency dispatch.
-    keywords:
-      - coldchain
-      - haccp
-      - logistics
-      - qr
   id: ari:cloud:ecosystem::app/105603d9-fed2-407d-846c-9e24aeeb1828

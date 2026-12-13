@@ -217,6 +217,20 @@ export async function findBatchByIssueKey(issueKey) {
   return batches.find((b) => Array.isArray(b.linkedIssues) && b.linkedIssues.includes(issueKey)) || null;
 }
 
+export async function findMentionedBatchId(text) {
+  if (!text || typeof text !== 'string') return null;
+  const ids = await ensureInitialized();
+  const upperText = text.toUpperCase();
+  for (const id of ids) {
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const boundaryRe = new RegExp(`(^|[^A-Z0-9_-])${escaped}([^A-Z0-9_-]|$)`);
+    if (boundaryRe.test(upperText)) {
+      return id;
+    }
+  }
+  return null;
+}
+
 export async function resetAndReseedBatches() {
   const existingIds = (await kvs.get(INDEX_KEY)) || [];
   const seeds = buildSeedBatches();

@@ -18,15 +18,15 @@ export default function ThermalChart({ batch }) {
   }
 
   const w = 520;
-  const h = 195;
+  const h = 200;
   const padL = 42;
-  const padR = 20;
+  const padR = 26;
   const padT = 24;
   const padB = 34;
 
   const temps = readings.map((r) => Number(r.temperatureC));
   const minY = Math.min(risk.minTempC - 1.5, ...temps) - 0.5;
-  const maxY = Math.max(risk.criticalTempC + 1.5, ...temps) + 0.6;
+  const maxY = Math.max(risk.criticalTempC + 1.8, ...temps) + 0.8;
   const spanY = Math.max(2, maxY - minY);
 
   const mapX = (i) => {
@@ -38,6 +38,8 @@ export default function ThermalChart({ batch }) {
   const ySafeTop = mapY(risk.maxTempC);
   const ySafeBottom = mapY(risk.minTempC);
   const yCritical = mapY(risk.criticalTempC);
+  const safeTopTickY = Math.abs(ySafeTop - yCritical) < 12 ? ySafeTop + 6 : ySafeTop + 3;
+  const safeBottomTickY = Math.abs(ySafeBottom - ySafeTop) < 12 ? ySafeBottom + 8 : ySafeBottom + 3;
 
   const points = readings.map((r, i) => `${mapX(i).toFixed(1)},${mapY(r.temperatureC).toFixed(1)}`).join(' ');
 
@@ -66,10 +68,10 @@ export default function ThermalChart({ batch }) {
         />
 
         {/* Y-axis reference ticks */}
-        <text x={padL - 6} y={ySafeBottom + 3} textAnchor="end" fontSize="9" fill="#5e6c84">
+        <text x={padL - 6} y={safeBottomTickY} textAnchor="end" fontSize="9" fill="#5e6c84">
           {risk.minTempC}°
         </text>
-        <text x={padL - 6} y={ySafeTop + 3} textAnchor="end" fontSize="9" fill="#1f845a" fontWeight="600">
+        <text x={padL - 6} y={safeTopTickY} textAnchor="end" fontSize="9" fill="#1f845a" fontWeight="600">
           {risk.maxTempC}°
         </text>
         <text x={padL - 6} y={yCritical + 3} textAnchor="end" fontSize="9" fill="#c9372c" fontWeight="600">
@@ -86,7 +88,15 @@ export default function ThermalChart({ batch }) {
           strokeDasharray="4 3"
           strokeWidth="1.2"
         />
-        <text x={w - padR - 2} y={Math.max(12, yCritical - 6)} textAnchor="end" fontSize="9.5" fill="#c9372c" fontWeight="600">
+        <text
+          x={padL + 6}
+          y={Math.max(12, yCritical - 6)}
+          textAnchor="start"
+          fontSize="9.5"
+          fill="#c9372c"
+          fontWeight="600"
+          style={{ paintOrder: 'stroke', stroke: '#ffffff', strokeWidth: 3, strokeLinejoin: 'round' }}
+        >
           Critical {risk.criticalTempC}°C
         </text>
 
@@ -116,14 +126,26 @@ export default function ThermalChart({ batch }) {
                   ? 'end'
                   : 'middle'
               : 'middle';
-          const placeBelow = cy - 10 < padT + 4;
-          const labelY = placeBelow ? cy + 15 : cy - 8;
+          const placeBelow = cy - 12 < padT + 4 || (Math.abs(cy - yCritical) <= 10 && r.temperatureC < risk.criticalTempC);
+          const labelY = placeBelow ? cy + 14 : cy - 8;
+          const tempAnchor =
+            readings.length > 1 && idx === readings.length - 1 ? 'end' : readings.length > 1 && idx === 0 ? 'start' : 'middle';
+          const tempX =
+            tempAnchor === 'end' ? cx + 6 : tempAnchor === 'start' ? cx - 6 : cx;
           return (
             <g key={`${r.timestamp}-${idx}`}>
               <circle cx={cx} cy={cy} r="4.5" fill={color} stroke="#fff" strokeWidth="1.5">
                 <title>{`${r.checkpoint}: ${r.temperatureC}°C (${r.notes})`}</title>
               </circle>
-              <text x={cx} y={labelY} textAnchor="middle" fontSize="9.5" fill="#172b4d" fontWeight="600">
+              <text
+                x={tempX}
+                y={labelY}
+                textAnchor={tempAnchor}
+                fontSize="9.5"
+                fill="#172b4d"
+                fontWeight="600"
+                style={{ paintOrder: 'stroke', stroke: '#ffffff', strokeWidth: 3, strokeLinejoin: 'round' }}
+              >
                 {r.temperatureC.toFixed(1)}°
               </text>
               {showXLabel && (

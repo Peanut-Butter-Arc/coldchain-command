@@ -444,6 +444,47 @@ function buildContingencyAdf({ batch, risk, actionType, summaryNote, protocols }
   };
 }
 
+const ACTION_ALIASES = {
+  QUARANTINE_REPLACE: 'QUARANTINE_REPLACE',
+  QUARANTINE: 'QUARANTINE_REPLACE',
+  QUARANTINED_REPLACED: 'QUARANTINE_REPLACE',
+  REPLACE: 'QUARANTINE_REPLACE',
+  EXPEDITE_ROUTING: 'EXPEDITE_ROUTING',
+  EXPEDITE: 'EXPEDITE_ROUTING',
+  EXPEDITED: 'EXPEDITE_ROUTING',
+  APPROVE_RELEASE: 'APPROVE_RELEASE',
+  RELEASE: 'APPROVE_RELEASE',
+  APPROVE: 'APPROVE_RELEASE',
+  CLEARED: 'APPROVE_RELEASE'
+};
+
+export function normalizeContingencyAction(actionType, fallbackAction = 'EXPEDITE_ROUTING') {
+  const key = String(actionType || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_');
+  if (ACTION_ALIASES[key]) {
+    return ACTION_ALIASES[key];
+  }
+  const fb = String(fallbackAction || 'EXPEDITE_ROUTING')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_');
+  return ACTION_ALIASES[fb] || 'EXPEDITE_ROUTING';
+}
+
+function orderConfluenceSpaces(spaces = [], meta = {}, confluenceProtocols = []) {
+  const preferredSpaceIds = new Set(
+    (confluenceProtocols || []).map((p) => String(p.spaceId || '')).filter(Boolean)
+  );
+  return [...spaces].sort((a, b) => {
+    const score = (s) =>
+      (meta?.confluenceSpaceKey && s.key === meta.confluenceSpaceKey ? 2 : 0) +
+      (preferredSpaceIds.has(String(s.id)) ? 1 : 0);
+    return score(b) - score(a);
+  });
+}
+
 /**
  * Creates a Jira contingency issue or posts an audit update onto an existing linked issue.
  */
@@ -464,7 +505,7 @@ export async function executeJiraContingency({
   const policyOverrides = await getPolicyOverrides();
   const risk = evaluateBatchRisk(batch, policyOverrides);
 
-  const normalizedAction = String(actionType || risk.recommendedAction).toUpperCase();
+  const normalizedAction = normalizeContingencyAction(actionType, risk.recommendedAction);
   const protocols = overview.confluenceProtocols;
   const dispositionMap = {
     QUARANTINE_REPLACE: 'QUARANTINED_REPLACED',
@@ -616,8 +657,7 @@ export async function addJiraComment({ issueKey, text, useAppAuth = false }) {
  * so judges can test the end-to-end Teamwork Graph + Confluence + Jira + Rovo workflow in one click.
  */
 export async function seedAtlassianDemoScenario() {
-  const overview = await getAtlassianOverview();
-  const batches = await listBatches();
+  const [overview, meta, batches] = await Promise.all([getAtlassianOverview(), getMeta(), listBatches()]);
   const report = {
     jiraProjectKey: null,
     confluenceSpaceKey: null,
@@ -626,13 +666,12 @@ export async function seedAtlassianDemoScenario() {
     warnings: []
   };
 
-  const space = overview.confluenceSpaces[0];
-  if (space) {
-    report.confluenceSpaceKey = space.key;
-    const haccpPage = await ensureConfluencePage(
-      space.id,
-      'ColdChain HACCP Protocol: Dairy, Protein & Produce (HACCP-01)',
-      `<h2>Cold-Chain Thermal Safety Matrix</h2>
+  const orderedSpaces = orderConfluenceSpaces(
+    overview.confluenceSpaces || [],
+    meta,
+    overview.confluenceProtocols
+  );
+  const haccpHtml = `<h2>Cold-Chain Thermal Safety Matrix</h2>
        <p>Applies to all ColdChain Command QR-tracked refrigerated shipments feeding central kitchens and branch hubs.</p>
        <table>
          <tr><th>Category</th><th>Safe Band</th><th>Critical Ceiling</th><th>Max Excursion</th><th>Mandatory Action</th></tr>
@@ -640,22 +679,47 @@ export async function seedAtlassianDemoScenario() {
          <tr><td>Chilled Protein (HACCP-PROTEIN-02)</td><td>-1.5C - 3.0C</td><td>6.0C</td><td>30 min</td><td>Zero tolerance over 6.0C; immediate quarantine and SLA claim</td></tr>
          <tr><td>Fresh Produce (HACCP-PRODUCE-03)</td><td>1.0C - 6.0C</td><td>10.0C</td><td>90 min</td><td>Prioritize first-out branch distribution</td></tr>
          <tr><td>Cold Biologics (GDP-PHARMA-04)</td><td>2.0C - 8.0C</td><td>10.5C</td><td>20 min</td><td>Immediate cold-vault transfer & QA pharmacist sign-off</td></tr>
-       </table>`,
-      { siteOrigin: overview.siteOrigin }
-    );
-    const slaPage = await ensureConfluencePage(
-      space.id,
-      'Supplier Cold-Chain SLA & Immediate Replacement Matrix',
-      `<h2>Supplier SLA & Emergency Dispatch Rules</h2>
+       </table>`;
+  const slaHtml = `<h2>Supplier SLA & Emergency Dispatch Rules</h2>
        <ul>
          <li><strong>Lacteos Bajio Express:</strong> 100% replacement dispatch within 90 minutes + 25% SLA penalty recovery when excursion exceeds 45 min on CDMX routes.</li>
          <li><strong>Carnicos Occidente ColdLink:</strong> Automatic credit + backup cold-hub reroute if core temperature exceeds 6.0C.</li>
          <li><strong>Branch Kitchen Priority:</strong> Always protect Kitchen-Roma-01 and Kitchen-Polanco-04 peak dinner prep windows first.</li>
-       </ul>`,
-      { siteOrigin: overview.siteOrigin }
-    );
-    report.createdPages.push(haccpPage, slaPage);
-    await searchConfluenceProtocols('haccp', { siteOrigin: overview.siteOrigin });
+       </ul>`;
+
+  let seededSpace = null;
+  if (orderedSpaces.length > 0) {
+    let lastError = null;
+    for (const candidateSpace of orderedSpaces) {
+      const haccpPage = await ensureConfluencePage(
+        candidateSpace.id,
+        'ColdChain HACCP Protocol: Dairy, Protein & Produce (HACCP-01)',
+        haccpHtml,
+        { siteOrigin: overview.siteOrigin }
+      );
+      if (haccpPage.error) {
+        lastError = haccpPage.error;
+        continue;
+      }
+      const slaPage = await ensureConfluencePage(
+        candidateSpace.id,
+        'Supplier Cold-Chain SLA & Immediate Replacement Matrix',
+        slaHtml,
+        { siteOrigin: overview.siteOrigin }
+      );
+      if (slaPage.error) {
+        lastError = slaPage.error;
+        continue;
+      }
+      seededSpace = candidateSpace;
+      report.confluenceSpaceKey = candidateSpace.key;
+      report.createdPages.push(haccpPage, slaPage);
+      await searchConfluenceProtocols('haccp', { siteOrigin: overview.siteOrigin });
+      break;
+    }
+    if (!seededSpace && lastError) {
+      report.warnings.push(`Could not seed Confluence pages in accessible spaces: ${lastError}`);
+    }
   } else {
     report.warnings.push('No Confluence space found or user lacks Confluence access on this site.');
   }
@@ -665,7 +729,7 @@ export async function seedAtlassianDemoScenario() {
     report.jiraProjectKey = project.key;
     await updateMeta({
       jiraProjectKey: project.key,
-      confluenceSpaceKey: space?.key || null,
+      confluenceSpaceKey: seededSpace?.key || orderedSpaces[0]?.key || null,
       demoSeededInAtlassian: true,
       lastSeededAt: new Date().toISOString()
     });
@@ -703,15 +767,7 @@ export async function publishConfluenceHaccpReport({ batch, summaryNote }) {
     return { ok: false, error: 'No accessible Confluence space found on this site.' };
   }
 
-  const preferredSpaceIds = new Set(
-    (overview.confluenceProtocols || []).map((p) => String(p.spaceId || '')).filter(Boolean)
-  );
-  const orderedSpaces = [...spaces].sort((a, b) => {
-    const score = (s) =>
-      (meta?.confluenceSpaceKey && s.key === meta.confluenceSpaceKey ? 2 : 0) +
-      (preferredSpaceIds.has(String(s.id)) ? 1 : 0);
-    return score(b) - score(a);
-  });
+  const orderedSpaces = orderConfluenceSpaces(spaces, meta, overview.confluenceProtocols);
 
   const policyOverrides = await getPolicyOverrides();
   const risk = evaluateBatchRisk(batch, policyOverrides);
@@ -759,23 +815,26 @@ export async function publishConfluenceHaccpReport({ batch, summaryNote }) {
   }
 
   const primaryIssueKey = Array.isArray(batch.linkedIssues) ? batch.linkedIssues[0] : null;
-  if (primaryIssueKey) {
-    const reportRef = created.webUrl ? `${created.title} (${created.webUrl})` : created.title;
-    await addJiraComment({
-      issueKey: primaryIssueKey,
-      text: `Published Confluence HACCP QA Audit Report: ${reportRef} in space ${targetSpace.key}.`
-    }).catch(() => {});
-  }
+  if (created.created) {
+    if (primaryIssueKey) {
+      const reportRef = created.webUrl ? `${created.title} (${created.webUrl})` : created.title;
+      await addJiraComment({
+        issueKey: primaryIssueKey,
+        text: `Published Confluence HACCP QA Audit Report: ${reportRef} in space ${targetSpace.key}.`
+      }).catch(() => {});
+    }
 
-  await appendAudit({
-    type: 'CONFLUENCE_QA_REPORT',
-    batchId: batch.id,
-    actor: 'ColdChain Commander',
-    message: `Published Confluence QA report "${title}" in space ${targetSpace.key}`
-  });
+    await appendAudit({
+      type: 'CONFLUENCE_QA_REPORT',
+      batchId: batch.id,
+      actor: 'ColdChain Commander',
+      message: `Published Confluence QA report "${title}" in space ${targetSpace.key}`
+    });
+  }
 
   return {
     ok: true,
+    created: Boolean(created.created),
     pageId: created.id,
     title: created.title,
     webUrl: created.webUrl || null,

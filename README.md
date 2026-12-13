@@ -20,9 +20,9 @@ ColdChain Command turns every physical QR label on a refrigerated pallet, kitche
 3. **Batch-Correlated Teamwork Graph, Smart Links (`graph:smartLink`), & Cross-Product Context**
    - Interactive **SVG Teamwork Graph** correlating live node connections across Confluence HACCP/SLA docs (with clickable `webUrl` links via paginated v2 + CQL search and `<style>`/entity sanitization), Teamwork Graph Curated Queries (`atlassianUserGoalsAndProjects`, `atlassianUserAssignedJiraWorkItems`, `atlassianUserReportedJiraWorkItems`, `jiraSpaceWorkItems`) ranked by direct lot/hub/supplier signals, affected hubs, Jira dispatches, and Rovo/MCP tools.
    - **Teamwork Graph Smart Links (`graph:smartLink`)**: pasting `https://coldchain-command.app/lot/LOT-MX-402` inside Jira or Confluence (or via `inlineCard` in dispatched tickets) resolves a live batch Smart Card preview.
-   - **Configurable Confluence Macro (`coldchain-live-macro`)** with strict per-page lot pinning (`configuredBatchId`) and tailored read-focused Confluence embed view, plus **Automatic Jira Event Trigger (`avi:jira:created:issue`)** with self-loop protection.
+   - **Configurable Confluence Macro (`coldchain-live-macro`)** with strict per-page lot pinning (`configuredBatchId`) and tailored read-focused Confluence embed view, plus **Automatic Jira Event Trigger (`avi:jira:created:issue`)** matching `LOT-...` prefixes, Smart Link URLs, and registered custom batch IDs with self-loop protection.
 4. **Rovo Agent (`rovo:agent`), Reusable Skill (`rovo:skill`), & Atlassian MCP (`rovo:mcp`)**
-   - **`ColdChain Commander`** Rovo agent + **`coldchain-triage`** skill (`SKILL.md`).
+   - **`ColdChain Commander`** Rovo agent (launchable in 1 click via `@forge/bridge` `rovo.open`) + **`coldchain-triage`** skill (`SKILL.md`).
    - **`ColdChain Ops MCP`** server exposing 5 permission-scoped tools (`inspect-batch-context`, `evaluate-thermal-risk`, `log-qr-telemetry`, `execute-contingency`, `publish-haccp-report`).
 
 ---
@@ -31,7 +31,7 @@ ColdChain Command turns every physical QR label on a refrigerated pallet, kitche
 
 1. Install the app on a Jira + Confluence Cloud site (or Forge Demo Site).
 2. Open **Apps -> ColdChain Command** in Jira.
-3. Click **Provision Demo Scenario** to create Confluence HACCP/SLA pages and linked Jira work items.
+3. In the **Judge Sandbox** bar, click **Provision Demo Scenario** to create Confluence HACCP/SLA pages and linked Jira work items.
 4. Inspect the **Interactive Teamwork Graph** by clicking any node (`Confluence Docs`, `Teamwork Graph`, `Jira Dispatches`, `Affected Hubs`, `Rovo & MCP`).
 5. Click **Download QR Label (.png)** on `LOT-MX-402`, open **Scan QR / Log Telemetry**, upload that PNG (or use the Critical Breach preset), and watch the risk escalate and dispatch to Jira.
-6. Click **Publish Confluence QA Report** (or ask **ColdChain Commander** in **Rovo Chat**: *"Assess cold-chain batch LOT-MX-402 and publish Confluence QA report"*).
+6. Click **Publish Confluence QA Report** or **Ask ColdChain Commander ↗** (or open **Rovo Chat** and prompt: *"Assess cold-chain batch LOT-MX-402 and publish Confluence QA report"*).
